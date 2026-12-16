@@ -30,6 +30,9 @@ import com.mazharansari.lumi.yachiyo.Eleven
 import com.mazharansari.lumi.yachiyo.Higgs
 import com.mazharansari.lumi.yachiyo.YachiyoVoice
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -332,8 +335,69 @@ object Links {
                 if (definite) state[slug] = "bad" }
     }
 
-    /** Re-check every broker/bot-token connection (called when the Connectors page opens). */
-    suspend fun verifyAll() { brokerSlugs.filter { S.flag("conn:" + it) }.forEach { verify(it) } }
+    /** Re-check every broker/bot-token connection, in parallel (11 Google services
+     *  sequentially took long enough that chat answered before verification finished). */
+    suspend fun verifyAll() {
+        coroutineScope { brokerSlugs.filter { S.flag("conn:" + it) }.map { async { verify(it) } }.awaitAll() }
+    }
+
+    private val refreshLock = Any()
+    @Volatile private var lastAutoVerify = 0L
+
+    /** Exchange an expired broker access token for a fresh one (the broker keeps the
+     *  refresh token; Google access tokens die after ~1 hour, so without this every
+     *  Google connector silently stops working an hour after sign-in). Blocking call,
+     *  synchronized so parallel verifies/tool calls never race two refreshes.
+     *  Returns true when a fresh token is now in the vault. */
+    fun refreshFamily(fam: String): Boolean = synchronized(refreshLock) {
+        val old = Vault.key("oauth_" + fam) ?: return false
+        runCatching {
+            val c = URL(Broker.URL_BASE + "/oauth/" + fam + "/refresh").openConnection() as HttpURLConnection
+            c.requestMethod = "POST"; c.doOutput = true; c.connectTimeout = 15000; c.readTimeout = 20000
+            c.setRequestProperty("Content-Type", "application/json"); c.setRequestProperty("User-Agent", Brand.NAME + "-Android")
+            c.outputStream.use { it.write(JSONObject().put("access_token", old).toString().toByteArray()) }
+            if (c.responseCode !in 200..299) return@runCatching false
+            val fresh = JSONObject(c.inputStream.bufferedReader().readText()).optString("access_token")
+            if (fresh.isBlank()) return@runCatching false
+            Vault.put("oauth_" + fam, fresh)
+            familySlugs(fam).forEach { if (state[it] == "bad") state.remove(it) }
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Auto-verify (Mazhar 2026-12-16): runs on app open and before every chat reply, so the
+     * agent never says "sign-in saved, not verified yet — open Connectors". Every saved
+     * connector is checked against its own service; an expired Google (or other broker)
+     * token is refreshed through the broker and re-checked, all without the user opening
+     * any page. Cheap when fresh: a verified set younger than 5 minutes is left alone.
+     */
+    suspend fun autoVerify(force: Boolean = false) {
+        val saved = brokerSlugs.filter { S.flag("conn:" + it) && tokenOf(it) != null }
+        if (saved.isEmpty()) return
+        val fresh = System.currentTimeMillis() - lastAutoVerify < 5 * 60_000 &&
+            saved.all { state[it] == "ok" }
+        if (!force && fresh) return
+        // Family representative first: if its token expired, refresh once, then the
+        // parallel verifyAll below checks every service with the fresh token.
+        for (fam in listOf("google", "slack", "figma", "asana", "hubspot", "discord")) {
+            if (Vault.key("oauth_" + fam) == null) continue
+            if (familySlugs(fam).none { S.flag("conn:" + it) }) continue
+            verify(fam)
+            if (state[fam] == "bad" && withContext(Dispatchers.IO) { refreshFamily(fam) }) verify(fam)
+        }
+        verifyAll()
+        // A service still "bad" after verifyAll with a family token may just be an
+        // expired token the representative check could not see (e.g. google flag off):
+        // one refresh + re-verify pass for those families.
+        for (fam in listOf("google", "slack", "figma", "asana", "hubspot", "discord")) {
+            if (Vault.key("oauth_" + fam) == null) continue
+            if (familySlugs(fam).none { state[it] == "bad" }) continue
+            if (withContext(Dispatchers.IO) { refreshFamily(fam) })
+                coroutineScope { familySlugs(fam).filter { S.flag("conn:" + it) }.map { async { verify(it) } }.awaitAll() }
+        }
+        lastAutoVerify = System.currentTimeMillis()
+    }
 
     /** Broker provider -> configured (OAuth app secrets present on the worker). Empty = unknown. */
     suspend fun brokerConfigured(): Map<String, Boolean> = withContext(Dispatchers.IO) {
@@ -605,7 +669,7 @@ fun ConnectorsPageAuthorize() {
     )
     LaunchedEffect(Unit) {
         brokerCfg = Links.brokerConfigured()
-        Links.verifyAll()
+        Links.autoVerify(force = true)
         // Parallel re-check: sequential connects made the page crawl.
         OneClick.list.mapNotNull { OneClick.server(it) }.filter { McpOAuth.signedIn(it.id) }
             .forEach { srv -> Llm.bg.launch { runCatching { kotlinx.coroutines.withTimeoutOrNull(10000) { Mcp.connect(srv, LiveLog(), interactive = false) } } } }

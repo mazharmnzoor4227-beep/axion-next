@@ -222,6 +222,10 @@ object S {
         jobs[c.id] = scope.launch {
             fun setText(t: String, done: Boolean = false) { val i = c.msgs.indexOfFirst { it.id == id }; if (i >= 0) c.msgs[i] = c.msgs[i].copy(text = t, streaming = !done) }
             if (flag("memory", true) && c.id != "incognito") Memory.learn(if (b != null) "bot:" + b.id else "user", prompt)
+            // Auto-verify before answering (Mazhar 2026-12-16): connector state in
+            // LIVE STATE / tool gating must be real, never "not verified yet".
+            // Instant when the verified set is fresh; capped so chat never hangs.
+            runCatching { withTimeoutOrNull(15000) { Links.autoVerify() } }
             // Routing (main chat and every bot): build work -> Antigravity, normal
             // chat -> cheap small model, Notion/n8n/connector work -> heavy model or
             // Antigravity. Recent user messages count, so "ab karo" after connecting

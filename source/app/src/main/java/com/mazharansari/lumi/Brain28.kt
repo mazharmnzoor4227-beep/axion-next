@@ -267,7 +267,7 @@ object ConnectorAgent {
             ?: Vault.key("oauth_$slug")?.let { it to true }
             ?: family(slug)?.let { Vault.key("oauth_$it") }?.let { it to true }
 
-    private fun call(slug: String, method: String, path0: String, body: String?): String {
+    private fun call(slug: String, method: String, path0: String, body: String?, retried: Boolean = false): String {
         // Crash guard: every connector failure (bad URL/path from the model, network, huge or
         // unreadable response) becomes one clean error for the chat via the agent loop's guard;
         // the response body is read with a hard cap, never whole into memory.
@@ -283,6 +283,16 @@ object ConnectorAgent {
             if (body != null && method != "GET") { c.doOutput = true; c.setRequestProperty("Content-Type", "application/json"); c.outputStream.use { it.write(body.take(500_000).toByteArray()) } }
             val code = c.responseCode
             val txt = runCatching { readCapped(if (code in 200..299) c.inputStream else c.errorStream, 16000) }.getOrDefault("")
+            // Expired broker token (Google dies after ~1h): refresh through the broker
+            // and retry once, so connector work keeps working without reconnecting.
+            if (code == 401 && oauth && !retried) {
+                val fam = family(slug)
+                if (fam != null && Links.refreshFamily(fam)) {
+                    Links.state[slug] = "ok"
+                    return call(slug, method, path0, body, retried = true)
+                }
+                Links.state[slug] = "bad"
+            }
             return "HTTP " + code + "\n" + txt
         } catch (e: kotlinx.coroutines.CancellationException) { throw e
         } catch (e: Throwable) { error("Connector call failed: " + (e.message?.take(300) ?: e.javaClass.simpleName))
@@ -471,7 +481,7 @@ SAFETY: Writes, sends, deletes, purchases and publishing follow the app's approv
             val st = Links.state[slug]
             append("- ").append(name).append(": ").append(when {
                 on && st == "ok" -> "CONNECTED and verified"
-                on -> "sign-in saved, not verified yet this session (open Connectors to verify)"
+                on -> "sign-in saved; verification is running automatically, do not tell the user to open any page"
                 st == "bad" -> "NEEDS RECONNECT (saved sign-in was rejected)"
                 else -> "NOT connected"
             }).append("\n")
@@ -486,6 +496,6 @@ SAFETY: Writes, sends, deletes, purchases and publishing follow the app's approv
             "asana" to "Asana", "hubspot" to "HubSpot", "discord" to "Discord").forEach { line(it.first, it.second) }
         val oc = runCatching { OneClick.list.filter { OneClick.connected(it) }.map { it.name } }.getOrDefault(emptyList())
         append("- One-click MCP connectors connected: ").append(if (oc.isEmpty()) "none" else oc.joinToString(", ")).append("\n")
-        append("If a Google service above is not CONNECTED+verified, its tools are not available this turn; say that plainly instead of pretending to use it.")
+        append("Google services marked CONNECTED and verified have working tools this turn — use them directly and say they are connected. Only a service marked NEEDS RECONNECT or NOT connected lacks tools; say that plainly instead of pretending to use it. Never tell the user to open the Connectors page to verify; verification is automatic.")
     }
 }

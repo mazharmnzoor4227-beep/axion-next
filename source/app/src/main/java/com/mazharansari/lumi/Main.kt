@@ -69,6 +69,10 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false)  // edge-to-edge: Compose receives the IME inset and animates it
         S.init(this)
+        // Auto-verify connectors on open (Mazhar 2026-12-16): Google/GitHub/etc. are
+        // checked (and expired tokens refreshed) in the background, so chat answers
+        // "connected" from real state without the user opening the Connectors page.
+        Llm.bg.launch { runCatching { Links.autoVerify(force = true) } }
         runCatching { Linux.reconcile() }
         intent?.data.let { if (!OpenRouterAuth.handle(it)) McpOAuth.handle(it) }
         // Own recomposer whose effect context pins MotionDurationScale to 1, so animations play even when the
