@@ -1,0 +1,3 @@
+# ninja log v5
+1	342	1797413041160198492	CMakeFiles/mirage_jni.dir/mirage_jni.cpp.o	c6493d0ec368c857
+342	358	1797413041176198408	/workspace/fe-improve/work/source/app/build/intermediates/cxx/RelWithDebInfo/574s151n/obj/armeabi-v7a/libmirage_jni.so	eec325e8d6c9041f
