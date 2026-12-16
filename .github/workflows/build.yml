@@ -5,7 +5,7 @@ on:
       tag:
         description: "Build tag"
         required: false
-        default: "v3.0.2"
+        default: "v3.0.3"
   push:
     branches: [main]
     paths:
@@ -57,8 +57,8 @@ jobs:
           echo "APK=$APK"
           ls -lh "$APK"
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$APK" | grep -i "SHA-256"
-          cp "$APK" AxionNext-3.0.2.apk
+          cp "$APK" AxionNext-3.0.3.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: AxionNext-3.0.2-apk
-          path: AxionNext-3.0.2.apk
+          name: AxionNext-3.0.3-apk
+          path: AxionNext-3.0.3.apk

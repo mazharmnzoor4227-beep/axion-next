@@ -178,7 +178,7 @@ object McpOAuth {
         val raw = Vault.secret("mcppend_" + state) ?: run { Toasts.show("Sign-in expired. Try again."); return }
         Vault.setSecret("mcppend_" + state, null)
         val p = JSONObject(raw)
-        if (code == null) { OneClick.installing = null; Toasts.show("Sign-in cancelled" + (err?.let { ": $it" } ?: "")); return }
+        if (code == null) { OneClick.clearPhaseFor(p.getString("id")); Toasts.show("Sign-in cancelled" + (err?.let { ": $it" } ?: "")); return }
         Llm.bg.launch {
             val ok = withContext(Dispatchers.IO) { runCatching {
                 val form = "grant_type=authorization_code&code=" + enc(code) + "&redirect_uri=" + enc(p.getString("redirect")) + "&client_id=" + enc(p.getString("client_id")) +
@@ -190,7 +190,7 @@ object McpOAuth {
             if (ok) { val s = Mcp.servers.firstOrNull { it.id == p.getString("id") }
                 // Non-interactive here: if the fresh token is still refused, say so honestly
                 // instead of reopening the sign-in page in a loop.
-                if (s != null) { s.enabled = true; s.status = "Verifying"; val log = LiveLog(); val c = Mcp.connect(s, log, interactive = false); OneClick.installing = null; if (c) s.status = s.tools.length().toString() + " tools"
+                if (s != null) { s.enabled = true; s.status = "Verifying"; OneClick.setPhaseFor(s.id, "Verifying…"); val log = LiveLog(); val c = Mcp.connect(s, log, interactive = false); OneClick.clearPhaseFor(s.id); if (c) s.status = s.tools.length().toString() + " tools" else s.status = "Sign-in needed"
                     Toasts.show(if (c) s.name + " connected (" + s.tools.length() + " tools)" else s.name + ": signed in, but tools could not be listed. " + (log.lines.lastOrNull { it.first == "err" }?.second ?: "Tap Connect to retry.")) } }
         }
     }
@@ -256,6 +256,41 @@ data class OneSvc(val slug: String, val name: String, val url: String, val desc:
 
 object OneClick {
     var installing by mutableStateOf<String?>(null)
+    /** Real sign-in phase per slug: "Opening sign-in…" / "Waiting for sign-in" / "Verifying…".
+     *  Absent = idle. This replaces the old fake "Installing…" busy flag that stuck forever
+     *  when the user came back from the browser without approving (Mazhar 2026-12-16). */
+    val phase = androidx.compose.runtime.mutableStateMapOf<String, String>()
+    private val phaseAt = mutableMapOf<String, Long>()
+    fun setPhase(slug: String, ph: String?) {
+        if (ph == null) { phase.remove(slug); phaseAt.remove(slug); if (installing == slug) installing = null }
+        else { phase[slug] = ph; phaseAt[slug] = System.currentTimeMillis(); installing = slug }
+    }
+    fun setPhaseFor(serverId: String, ph: String?) =
+        list.firstOrNull { server(it)?.id == serverId }?.let { setPhase(it.slug, ph) }
+    fun clearPhaseFor(serverId: String) = setPhaseFor(serverId, null)
+    /** User backed out of the browser sign-in: clear the waiting state so the row is tappable
+     *  again. The pending OAuth record is kept, so approving late still connects. */
+    fun cancelWait(o: OneSvc, toast: Boolean = true) {
+        if (phase[o.slug] != "Waiting for sign-in") return
+        setPhase(o.slug, null)
+        server(o)?.let { if (it.status == "Waiting for sign-in" || it.status == "Opening sign-in") it.status = "Sign-in cancelled" }
+        if (toast) Toasts.show(o.name + " sign-in cancelled. Tap Connect to try again.")
+    }
+    /** Called when the app comes back to the foreground. If a sign-in was left waiting in the
+     *  browser and no callback arrived within a short grace period, the user backed out —
+     *  clear it instead of showing a stuck "Installing…" forever. */
+    fun onAppResume() {
+        val waiting = phase.filterValues { it == "Waiting for sign-in" }.keys.toList()
+        waiting.forEach { slug ->
+            val at = phaseAt[slug] ?: 0L
+            if (System.currentTimeMillis() - at < 6000) return@forEach
+            Llm.bg.launch {
+                kotlinx.coroutines.delay(3500)
+                val o = list.firstOrNull { it.slug == slug } ?: return@launch
+                if (phase[slug] == "Waiting for sign-in" && (phaseAt[slug] ?: 0L) == at) cancelWait(o)
+            }
+        }
+    }
     val verified = androidx.compose.runtime.mutableStateMapOf<String, Boolean>()
     val list = listOf(
         OneSvc("notion", "Notion", "https://mcp.notion.com/mcp", "Pages, databases and search"),
@@ -285,24 +320,33 @@ object OneClick {
      *  exists but tools are missing or the last check failed, re-list tools first (re-authorizing
      *  only if the service refuses the stored sign-in) instead of starting over. */
     fun connect(o: OneSvc, log: LiveLog = LiveLog()) {
-        installing = o.slug
+        if (phase[o.slug] == "Waiting for sign-in") { Toasts.show(o.name + " sign-in is already open in the browser."); return }
+        setPhase(o.slug, "Opening sign-in…")
         val s = server(o) ?: McpServer("m" + System.currentTimeMillis().toString(36), o.name, o.url, if (o.url.endsWith("/sse")) "sse" else "auto").also { Mcp.servers.add(it); Mcp.save() }
-        val openedAt = S.choice["ocopen:" + o.slug]?.toLongOrNull() ?: 0L
-        if (s.status == "Opening sign-in" && System.currentTimeMillis() - openedAt < 120_000) return
         if (McpOAuth.signedIn(s.id)) {
             // A server toggled off in the MCP page must not stay invisible to the agent while
             // this page says Connected: tapping Connect re-enables it.
             s.enabled = true; Mcp.save()
-            s.status = "Checking sign-in"
-            Llm.bg.launch { val ok = Mcp.connect(s, log, interactive = true); if (ok) { s.status = s.tools.length().toString() + " tools"; installing = null } else if (!McpOAuth.signedIn(s.id)) installing = null
-                if (!ok && McpOAuth.signedIn(s.id)) android.os.Handler(android.os.Looper.getMainLooper()).post { Toasts.show(o.name + ": " + (log.lines.lastOrNull { it.first == "err" }?.second ?: "could not list tools")) } }
+            s.status = "Verifying"; setPhase(o.slug, "Verifying…")
+            Llm.bg.launch { val ok = Mcp.connect(s, log, interactive = true)
+                when {
+                    ok -> { s.status = s.tools.length().toString() + " tools"; setPhase(o.slug, null) }
+                    // Interactive connect re-opened the browser sign-in: wait for the callback
+                    // (onAppResume clears this if the user backs out again).
+                    log.lines.any { it.second.contains("Opening the sign-in page") } -> { s.status = "Waiting for sign-in"; setPhase(o.slug, "Waiting for sign-in") }
+                    else -> { s.status = "Sign-in needed"; setPhase(o.slug, null)
+                        android.os.Handler(android.os.Looper.getMainLooper()).post { Toasts.show(o.name + ": " + (log.lines.lastOrNull { it.first == "err" }?.second ?: "could not list tools")) } }
+                } }
             return
         }
         s.status = "Opening sign-in"; S.choice["ocopen:" + o.slug] = System.currentTimeMillis().toString(); S.save()
-        Llm.bg.launch { if (!McpOAuth.begin(s, null, log)) { s.status = "Sign-in failed"; installing = null; android.os.Handler(android.os.Looper.getMainLooper()).post { Toasts.show(o.name + ": " + (log.lines.lastOrNull()?.second ?: "sign-in failed")) } } }
+        Llm.bg.launch {
+            if (McpOAuth.begin(s, null, log)) { s.status = "Waiting for sign-in"; setPhase(o.slug, "Waiting for sign-in") }
+            else { s.status = "Sign-in failed"; setPhase(o.slug, null); android.os.Handler(android.os.Looper.getMainLooper()).post { Toasts.show(o.name + ": " + (log.lines.lastOrNull()?.second ?: "sign-in failed")) } } }
     }
 
     fun disconnect(o: OneSvc) {
+        setPhase(o.slug, null); verified.remove(o.slug)
         val s = server(o) ?: return
         // Forget it locally first so the UI stops saying Connected at once; revoking at the
         // service happens in the background and must not keep a dead entry looking alive.

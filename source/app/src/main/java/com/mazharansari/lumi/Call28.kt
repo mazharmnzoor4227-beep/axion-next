@@ -9,7 +9,8 @@ import kotlinx.coroutines.channels.Channel
 
 /**
  * 2.8 voice route used when Gemini Live is not available: on-device speech recognition, any connected chat model
- * (streamed), and streaming speech (Boson AI Higgs live, then ElevenLabs, then the on-device voices). The speaker can
+ * (streamed), and the phone's own TTS voice (start() sets StreamTts.forcePhone, so Boson/ElevenLabs are NOT
+ * used on this route and must never be claimed for it). The speaker can
  * interrupt (barge-in). Events: listening, you, thinking, reply, speaking, error.
  */
 /**
@@ -167,5 +168,8 @@ object CallRoute {
         Llm.connected().isNotEmpty() -> "classic"
         else -> "none"
     }
-    fun voiceName(): String = when { com.mazharansari.lumi.yachiyo.Higgs.usable() -> "Boson AI voice"; com.mazharansari.lumi.yachiyo.Eleven.usable() -> "ElevenLabs voice"; else -> "Phone voice" }
+    /** Classic/antigravity calls force phone TTS (ClassicCall.start sets
+     *  StreamTts.forcePhone), so the honest label is always Phone voice —
+     *  Boson/ElevenLabs only ever speak in read-aloud, never on this route. */
+    fun voiceName(): String = "Phone voice"
 }

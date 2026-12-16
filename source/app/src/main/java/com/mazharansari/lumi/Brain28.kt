@@ -52,7 +52,10 @@ object BotBrain {
         val r = Brain.detect(b.name, b.instr)
         val l = ArrayList<String>()
         l.add(r.tools)
-        l.add("searching the web and reading pages")
+        // Only claim web access when the tools really reach this bot: web search
+        // toggle on, and not a specialist whose scope has no web tools.
+        if (S.flag("websearch", true) && b.id !in setOf("expert-designer", "expert-motion"))
+            l.add("searching the web and reading pages")
         l.add("writing and previewing code projects")
         val mcp = Mcp.servers.filter { it.enabled && it.tools.length() > 0 }.map { it.name }
         if (mcp.isNotEmpty()) l.add("working in " + mcp.take(6).joinToString(", "))
@@ -101,7 +104,9 @@ object BotBrain {
         if (br.style.isNotBlank()) append("\n\nHow you work: " + br.style)
         // Counters provisioned personas that claim "I can't browse": when the web tools are
         // offered in a chat they are the bot's real browser, whatever the persona says.
-        if (S.flag("websearch", true)) append("\n\nBrowsing: in chats where web_search, web_fetch and browser_scrape tools are available, you can and must browse the web with them for research, current information and trending topics (including YouTube trending, with real watch links from the tools). Never refuse research by saying you cannot browse, search or open a site. You still cannot download or rip copyrighted videos or files; say so plainly if asked and do the research part anyway.")
+        // Designer/Motion scopes carry no web tools, and web search OFF removes them
+        // for everyone (ToolRun.toolsFor) — only promise browsing when it is real.
+        if (S.flag("websearch", true) && b.id !in setOf("expert-designer", "expert-motion")) append("\n\nBrowsing: in chats where web_search, web_fetch and browser_scrape tools are available, you can and must browse the web with them for research, current information and trending topics (including YouTube trending, with real watch links from the tools). Never refuse research by saying you cannot browse, search or open a site. You still cannot download or rip copyrighted videos or files; say so plainly if asked and do the research part anyway.")
         if (ImageGen.allowed(b.id)) append("\n\nImage generation: you HAVE the generate_image tool in this chat (Gemini image model when a key is saved, otherwise free Pollinations flux with no watermark). For any logo, banner, poster, thumbnail, illustration or visual, call generate_image yourself with a detailed English prompt and the right aspect_ratio, then put the returned /projects/attachments/<file> path on its own line in your reply so the image card renders. NEVER refuse image work, never say you cannot generate images, and never send the user to an outside image site.")
         append("\n\nYou have a private memory that persists across chats. Use the memory tool to save durable facts (preferences, decisions, project details) the moment you learn them, replace outdated ones, and remove wrong ones. Keep entries short; your memory is limited to " + MEMORY_LIMIT + " characters.")
     }
@@ -287,12 +292,17 @@ object ConnectorAgent {
     fun tools(): List<ToolDef> {
         val catalog = connectorCatalog.filter { Links.connected(it.slug) && apis.containsKey(it.slug) }
             .map { Triple(it.slug, it.name, it.name) }
-        val google = if (Links.connected("google") || Links.connected("gmail"))
-            listOf(Triple("gmail", "Gmail", "Gmail"), Triple("googledrive", "Google Drive", "Google Drive"),
+        // Per-service gate: a Google service's tools are offered only when THAT
+        // service verified ok (Links.state == "ok" from its own endpoint/scope
+        // check), not merely because the family sign-in exists. One granted
+        // scope must not hand the model nine unverified services.
+        val google = listOf(Triple("gmail", "Gmail", "Gmail"), Triple("googledrive", "Google Drive", "Google Drive"),
                 Triple("googlecalendar", "Google Calendar", "Google Calendar"), Triple("googledocs", "Google Docs", "Google Docs"),
                 Triple("googlesheets", "Google Sheets", "Google Sheets"), Triple("googleslides", "Google Slides", "Google Slides"),
                 Triple("googlecontacts", "Google Contacts", "Google Contacts"), Triple("googletasks", "Google Tasks", "Google Tasks"),
-                Triple("googleforms", "Google Forms", "Google Forms"), Triple("googleyoutube", "YouTube", "YouTube")) else emptyList()
+                Triple("googleforms", "Google Forms", "Google Forms"), Triple("googleyoutube", "YouTube", "YouTube"))
+            .filter { (slug, _, _) -> Links.state[slug] == "ok" &&
+                (Links.connected(slug) || Links.connected("google")) }
         return (catalog + google).flatMap { (slug, name, group) ->
         val api = apis.getValue(slug)
         val base = (if (slug == "linear") "Linear GraphQL: POST path 'graphql' with body {\"query\":...}." else "Base URL " + api.base + ".") +

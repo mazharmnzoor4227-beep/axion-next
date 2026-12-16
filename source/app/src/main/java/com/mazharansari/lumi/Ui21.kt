@@ -158,6 +158,32 @@ object Links {
      *  only counts as connected when its flag is on, a token is actually in the vault, and the last
      *  check did not fail — the flag alone never shows "Connected". */
     val state = mutableStateMapOf<String, String>()
+    /** Real broker sign-in phase per family slug: "Waiting for sign-in" / "Verifying…".
+     *  Absent = idle. Rows show this instead of a dead Connect or a fake Installing. */
+    val busy = mutableStateMapOf<String, String>()
+    private val busyAt = mutableMapOf<String, Long>()
+    private val brokerGen = mutableMapOf<String, Int>()
+    private fun setBusy(fam: String, ph: String?) {
+        if (ph == null) { busy.remove(fam); busyAt.remove(fam) }
+        else { busy[fam] = ph; busyAt[fam] = System.currentTimeMillis() }
+    }
+    /** App back in foreground: a broker sign-in left waiting with no token arriving means the
+     *  user backed out of the browser — stop polling and clear the row instead of spinning
+     *  for the full 3-minute timeout. */
+    fun onAppResume() {
+        busy.filterValues { it == "Waiting for sign-in" }.keys.toList().forEach { fam ->
+            val at = busyAt[fam] ?: 0L
+            if (System.currentTimeMillis() - at < 6000) return@forEach
+            Llm.bg.launch {
+                delay(3500)
+                if (busy[fam] == "Waiting for sign-in" && (busyAt[fam] ?: 0L) == at) {
+                    brokerGen[fam] = (brokerGen[fam] ?: 0) + 1
+                    setBusy(fam, null)
+                    Toasts.show("Sign-in cancelled. Tap Connect to try again.")
+                }
+            }
+        }
+    }
     /** Broker OAuth family of a slug. Engine.Broker.family only knows github/google, so the
      *  full map (workstream 6) lives here and in ConnectorAgent.family. */
     fun family(slug: String): String? = when {
@@ -327,30 +353,41 @@ object Links {
      */
     fun brokerConnect(ctx: android.content.Context, slug: String, name: String) {
         val fam = family(slug) ?: return
+        if (busy[fam] != null) { Toasts.show(name + " sign-in is already open."); return }
         val chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
         val rnd = java.security.SecureRandom()
         val sess = (1..32).map { chars[rnd.nextInt(chars.length)] }.joinToString("")
+        setBusy(fam, "Waiting for sign-in")
         runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(Broker.URL_BASE + "/oauth/" + fam + "/start?s=" + sess))) }
-            .onFailure { Toasts.show("Could not open the browser for " + name + " sign-in."); return }
+            .onFailure { setBusy(fam, null); Toasts.show("Could not open the browser for " + name + " sign-in."); return }
+        val gen = (brokerGen[fam] ?: 0) + 1; brokerGen[fam] = gen
         Llm.bg.launch {
             var done = false
             for (i in 0 until 90) {
                 delay(2000)
+                if (brokerGen[fam] != gen) { done = true; break }  // cancelled on resume
                 val o = withContext(Dispatchers.IO) {
                     runCatching { get(Broker.URL_BASE + "/oauth/session/" + sess, emptyMap()) }.getOrNull() }
                 if (o?.optString("status") == "done") {
                     val tok = o.optString("access_token")
                     if (tok.isBlank()) { Toasts.show("Sign-in finished but no token arrived. Tap Connect to try again."); done = true; break }
+                    // Verify FIRST, then switch on: "Connected" is only shown for services
+                    // whose own endpoint accepted the token (Mazhar: no fake Connected).
+                    setBusy(fam, "Verifying…")
                     Vault.put("oauth_" + fam, tok)
-                    familySlugs(fam).forEach { S.flags["conn:" + it] = true }
-                    S.save()
                     familySlugs(fam).forEach { verify(it) }
-                    Toasts.show(name + " connected"); done = true; break
+                    val okSlugs = familySlugs(fam).filter { state[it] == "ok" }
+                    familySlugs(fam).forEach { S.flags["conn:" + it] = it in okSlugs }
+                    S.save()
+                    if (slug in okSlugs || fam in okSlugs) Toasts.show(name + " connected")
+                    else Toasts.show(name + " sign-in finished but verification failed. Tap Connect to try again.")
+                    done = true; break
                 }
                 if (o?.optString("status") in listOf("error", "failed")) {
                     Toasts.show("Sign-in failed. Tap Connect to try again."); done = true; break
                 }
             }
+            if (brokerGen[fam] == gen) setBusy(fam, null)
             if (!done) Toasts.show("Connection timed out. Tap Connect to try again.")
         }
     }
@@ -456,9 +493,12 @@ fun ConnectSheet(slug: String, name: String, onDismiss: () -> Unit) {
                      else "Tap Authorize and " + name + "'s own page opens: log in, or create a free account if you do not have one, then approve access. You return here connected — no key or token to copy.",
                     color = p.muted, fontSize = 13.sp, lineHeight = 18.sp, modifier = Modifier.padding(vertical = 8.dp))
                 if (srv != null && !on && srv.status.isNotBlank()) Text(srv.status, color = p.muted, fontSize = 13.sp, modifier = Modifier.padding(bottom = 6.dp))
+                val ph = OneClick.phase[oc.slug]
                 Row(Modifier.padding(vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (!on) PillButton("Authorize " + name, icon = Ic.OpenInNew) { onDismiss(); OneClick.connect(oc) }
-                    if (srv != null) PillButton("Disconnect", icon = Ic.LinkOff, solid = false) { OneClick.disconnect(oc); onDismiss() }
+                    if (!on && ph == null) PillButton("Authorize " + name, icon = Ic.OpenInNew) { onDismiss(); OneClick.connect(oc) }
+                    if (ph != null) PillButton(ph, solid = false) {}
+                    if (ph == "Waiting for sign-in") PillButton("Cancel", solid = false) { OneClick.cancelWait(oc); onDismiss() }
+                    if (srv != null && ph == null) PillButton("Disconnect", icon = Ic.LinkOff, solid = false) { OneClick.disconnect(oc); onDismiss() }
                 }
             } else if (slug == "telegram") {
                 val on = Links.connected("telegram")
@@ -506,13 +546,12 @@ fun ConnectSheet(slug: String, name: String, onDismiss: () -> Unit) {
                     slug == "discord" -> "Tap Connect and Discord's authorize page opens. User sign-in shows your account and servers; reading or sending channel messages needs a bot, which Discord does not issue through sign-in."
                     else -> "Tap Connect and " + name + "'s authorize page opens. Approve there and you return here connected."
                 }, color = p.muted, fontSize = 13.sp, lineHeight = 18.sp, modifier = Modifier.padding(vertical = 8.dp))
+                val busyPh = Links.busy[fam]
                 when {
-                    on -> PillButton("Disconnect " + name, icon = Ic.LinkOff, solid = false, modifier = Modifier.padding(vertical = 10.dp)) {
+                    on -> PillButton("Disconnect " + (if (fam == "google") "Google" else name), icon = Ic.LinkOff, solid = false, modifier = Modifier.padding(vertical = 10.dp)) {
                         Links.disconnect(slug); Toasts.show(name + " disconnected"); onDismiss() }
-                    broker == null -> PillButton("Connect " + name, icon = Ic.OpenInNew, modifier = Modifier.padding(vertical = 10.dp)) {
-                        if (S.flag("conn:" + slug)) { S.flags["conn:" + slug] = false; S.save() }
-                        onDismiss()
-                        if (fam == "github") Broker.toggle(ctx, slug, name, "") else Links.brokerConnect(ctx, slug, name) }
+                    busyPh != null -> PillButton(busyPh, solid = false, modifier = Modifier.padding(vertical = 10.dp)) {}
+                    broker == null -> PillButton("Checking broker…", solid = false, modifier = Modifier.padding(vertical = 10.dp)) {}
                     broker == true -> PillButton("Connect " + name, icon = Ic.OpenInNew, modifier = Modifier.padding(vertical = 10.dp)) {
                         // Stale flag with no live token must not turn Connect into a silent disconnect.
                         if (S.flag("conn:" + slug)) { S.flags["conn:" + slug] = false; S.save() }
@@ -546,7 +585,17 @@ fun ConnectorsPageAuthorize() {
     var brokerCfg by remember { mutableStateOf<Map<String, Boolean>?>(null) }
     // Restored broker/token services (workstream 6): slug, name, description, section.
     val brokerSvc = listOf(
-        listOf("google", "Google Workspace", "Gmail, Drive, Calendar, Docs, Sheets, Slides, Contacts, Tasks, Forms, YouTube", "Productivity"),
+        listOf("google", "Google Workspace", "One Google sign-in for all services below", "Productivity"),
+        listOf("gmail", "Gmail", "Read, search and send email", "Productivity"),
+        listOf("googlecalendar", "Google Calendar", "Events and schedules", "Productivity"),
+        listOf("googledrive", "Google Drive", "Files and folders", "Productivity"),
+        listOf("googledocs", "Google Docs", "Documents", "Productivity"),
+        listOf("googlesheets", "Google Sheets", "Spreadsheets", "Productivity"),
+        listOf("googleslides", "Google Slides", "Presentations", "Productivity"),
+        listOf("googlecontacts", "Google Contacts", "People and email addresses", "Productivity"),
+        listOf("googletasks", "Google Tasks", "Task lists", "Productivity"),
+        listOf("googleforms", "Google Forms", "Forms and responses", "Productivity"),
+        listOf("googleyoutube", "YouTube", "Channels, playlists and search", "Productivity"),
         listOf("slack", "Slack", "Channels and messages", "Communication"),
         listOf("figma", "Figma", "Design files and comments", "Developer"),
         listOf("asana", "Asana", "Tasks and projects", "Productivity"),
@@ -607,7 +656,7 @@ fun ConnectorsPageAuthorize() {
                             }
                             Text(if (on) "Ready" else "Connect", color = if (on) p.green else p.onText, fontSize = 14.sp, fontWeight = FontWeight.Medium,
                                 modifier = Modifier.clip(RoundedCornerShape(50)).then(if (on) Modifier.border(1.dp, p.line, RoundedCornerShape(50)) else Modifier.background(p.text))
-                                    .clickable { if (on) S.push(Screen.Page("connector:github")) else { if (S.flag("conn:github")) { S.flags["conn:github"] = false; S.save() }; Broker.toggle(ctx, "github", "GitHub", "") } }.padding(horizontal = 14.dp, vertical = 7.dp))
+                                    .clickable { S.push(Screen.Page("connector:github")) }.padding(horizontal = 14.dp, vertical = 7.dp))
                         }
                     }
                     rows.forEach { c ->
@@ -618,42 +667,42 @@ fun ConnectorsPageAuthorize() {
                             LogoTile(c.slug, c.name, 42.dp)
                             Column(Modifier.weight(1f).padding(horizontal = 14.dp)) {
                                 Text(c.name, color = p.text, fontSize = 16.sp)
-                                Text(when { on -> "Connected, " + srv!!.tools.length() + " tools"; OneClick.needsReconnect(c) -> "Needs reconnect"; srv != null && srv.status == "Sign-in needed" -> "Sign-in expired, tap Connect"; else -> c.desc },
+                                Text(when { on -> "Connected, " + srv!!.tools.length() + " tools"; OneClick.phase[c.slug] != null -> OneClick.phase[c.slug]!!; OneClick.needsReconnect(c) -> "Needs reconnect"; srv != null && srv.status == "Sign-in needed" -> "Sign-in expired, tap Connect"; else -> c.desc },
                                     color = when { on -> p.green; OneClick.needsReconnect(c) -> p.danger; else -> p.muted }, fontSize = 13.sp, maxLines = 1)
                             }
-                            Text(when { on -> "Ready"; OneClick.installing == c.slug -> "Installing…"; OneClick.needsReconnect(c) -> "Reconnect"; else -> "Install" }, color = if (on) p.green else p.onText, fontSize = 14.sp, fontWeight = FontWeight.Medium,
-                                modifier = Modifier.clip(RoundedCornerShape(50)).then(if (on) Modifier.border(1.dp, p.line, RoundedCornerShape(50)) else Modifier.background(p.text))
-                                    .clickable { if (on) S.push(Screen.Page("connector:" + c.slug)) else if (OneClick.installing != c.slug) OneClick.connect(c) }.padding(horizontal = 14.dp, vertical = 7.dp))
+                            val ph = OneClick.phase[c.slug]
+                            Text(when { on -> "Ready"; ph != null -> ph; OneClick.needsReconnect(c) -> "Reconnect"; else -> "Connect" }, color = if (on) p.green else p.onText, fontSize = 14.sp, fontWeight = FontWeight.Medium,
+                                modifier = Modifier.clip(RoundedCornerShape(50)).then(if (on || ph != null) Modifier.border(1.dp, p.line, RoundedCornerShape(50)) else Modifier.background(p.text))
+                                    .clickable { S.push(Screen.Page("connector:" + c.slug)) }.padding(horizontal = 14.dp, vertical = 7.dp))
                         }
                     }
                     bRows.forEach { (slug, name, desc, _) ->
                         if (!first) HorizontalDivider(Modifier.padding(start = 64.dp), 0.6.dp, p.line)
                         first = false
                         val on = Links.connected(slug)
-                        val configured = if (slug == "telegram") true else brokerCfg?.get(slug)
+                        val famSlug = Links.family(slug) ?: slug
+                        val configured = if (slug == "telegram") true else brokerCfg?.get(famSlug)
+                        val busyPh = Links.busy[famSlug]
                         Row(Modifier.fillMaxWidth().clickable { Links.sheet = slug }.padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                             LogoTile(slug, name, 42.dp)
                             Column(Modifier.weight(1f).padding(horizontal = 14.dp)) {
                                 Text(name, color = p.text, fontSize = 16.sp)
                                 Text(when {
                                     on -> "Connected" + (S.choice["connName:" + slug]?.let { " as $it" } ?: "")
-                                    configured == false -> "Not set up on broker yet"
+                                    busyPh != null -> busyPh
+                                    configured == false -> "Not set up on broker yet — tap for details"
+                                    configured == null -> "Checking broker…"
+                                    Links.state[slug] == "bad" -> "Needs reconnect"
                                     else -> desc
-                                }, color = if (on) p.green else p.muted, fontSize = 13.sp, maxLines = 1)
+                                }, color = if (on) p.green else if (Links.state[slug] == "bad") p.danger else p.muted, fontSize = 13.sp, maxLines = 1)
                             }
-                            Text(when { on -> "Ready"; configured == false -> "Not set up"; else -> "Connect" },
-                                color = if (on) p.green else if (configured == false) p.muted else p.onText,
+                            Text(when { on -> "Ready"; busyPh != null -> busyPh; configured == false -> "Not set up"; configured == null -> "Checking…"; else -> "Connect" },
+                                color = if (on) p.green else if (configured != true || busyPh != null) p.muted else p.onText,
                                 fontSize = 14.sp, fontWeight = FontWeight.Medium,
                                 modifier = Modifier.clip(RoundedCornerShape(50)).then(
-                                    if (on || configured == false) Modifier.border(1.dp, p.line, RoundedCornerShape(50))
+                                    if (on || configured != true || busyPh != null) Modifier.border(1.dp, p.line, RoundedCornerShape(50))
                                     else Modifier.background(p.text))
-                                    .clickable {
-                                        when {
-                                            on || slug == "telegram" || configured == false -> Links.sheet = slug
-                                            else -> { if (S.flag("conn:" + slug)) { S.flags["conn:" + slug] = false; S.save() }
-                                                Links.brokerConnect(ctx, slug, name) }
-                                        }
-                                    }.padding(horizontal = 14.dp, vertical = 7.dp))
+                                    .clickable { Links.sheet = slug }.padding(horizontal = 14.dp, vertical = 7.dp))
                         }
                     }
                 }
@@ -748,7 +797,7 @@ fun CustomConnectorPage() {
                 if (customMsg.isNotBlank()) Text(customMsg, color = if (customErr) p.danger else p.muted, fontSize = 12.sp, lineHeight = 16.sp, modifier = Modifier.padding(top = 10.dp))
             }
         }
-        SectionLabel("Installed custom servers")
+        SectionLabel("Custom servers")
         if (Mcp.servers.isEmpty()) Text("No custom servers yet.", color = p.muted, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp))
         else Group {
             Mcp.servers.toList().forEachIndexed { i, srv ->
@@ -756,7 +805,11 @@ fun CustomConnectorPage() {
                 Row(Modifier.fillMaxWidth().heightIn(min = Ax.rowH).padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f).padding(end = 12.dp)) {
                         Text(srv.name, color = p.text, fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1)
-                        Text(if (srv.stdio.isNotBlank()) "Local server · " + srv.stdio else srv.url.ifBlank { srv.status }, color = p.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(when {
+                            srv.tools.length() > 0 -> srv.tools.length().toString() + " tools ready"
+                            srv.stdio.isNotBlank() -> "Local server · not tested yet · " + srv.stdio
+                            else -> srv.status.ifBlank { srv.url }
+                        }, color = if (srv.tools.length() > 0) p.green else p.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     PillButton("Remove", solid = false) { Mcp.drop(srv.id); Vault.setSecret("mcp_" + srv.id, null); Mcp.servers.remove(srv); Mcp.save() }
                 }

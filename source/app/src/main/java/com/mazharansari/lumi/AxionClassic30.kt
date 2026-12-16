@@ -352,8 +352,7 @@ fun ConnectorDetailPage(slug: String) {
             Spacer(Modifier.height(10.dp))
             when {
                 on -> ClassicBadge("Connected · Ready · " + (srv?.tools?.length() ?: 0) + " tools", p.green)
-                OneClick.installing == c.slug || srv?.status in listOf("Opening sign-in", "Checking sign-in", "Verifying") ->
-                    ClassicBadge(if (srv?.status == "Verifying" || srv?.status == "Checking sign-in") "Verifying…" else "Installing…", p.muted)
+                OneClick.phase[c.slug] != null -> ClassicBadge(OneClick.phase[c.slug]!!, p.muted)
                 OneClick.needsReconnect(c) -> ClassicBadge("Needs reconnect", p.danger)
                 else -> ClassicBadge("Not connected", p.muted)
             }
@@ -394,7 +393,7 @@ fun ConnectorDetailPage(slug: String) {
                         }.getOrDefault(false)
                         testMsg = if (ok) "✓ " + c.name + " is connected. The agent has " + (srv2?.tools?.length() ?: 0) +
                             " tools. Ask in chat, for example \"" + c.name + ": …\", and the agent does the work."
-                        else "✗ " + c.name + " test failed. The sign-in may have expired. Disconnect, then install it again."
+                        else "✗ " + c.name + " test failed. The sign-in may have expired. Disconnect, then connect it again."
                     }
                 }
                 if (testMsg.isNotBlank()) Text(testMsg, color = if (testMsg.startsWith("✓")) p.green else p.muted,
@@ -410,9 +409,14 @@ fun ConnectorDetailPage(slug: String) {
         }
         Spacer(Modifier.height(20.dp))
         Column(Modifier.padding(horizontal = 16.dp)) {
-            if (!on && (OneClick.installing == c.slug || srv?.status in listOf("Opening sign-in", "Checking sign-in", "Verifying")))
-                PillButton(if (srv?.status == "Verifying" || srv?.status == "Checking sign-in") "Verifying…" else "Installing…", solid = false, modifier = Modifier.fillMaxWidth()) {}
-            else if (!on) PillButton(if (OneClick.needsReconnect(c)) "Reconnect " + c.name else "Install " + c.name, modifier = Modifier.fillMaxWidth()) { OneClick.connect(c) }
+            if (!on && OneClick.phase[c.slug] != null) {
+                PillButton(OneClick.phase[c.slug]!!, solid = false, modifier = Modifier.fillMaxWidth()) {}
+                if (OneClick.phase[c.slug] == "Waiting for sign-in") {
+                    Spacer(Modifier.height(10.dp))
+                    PillButton("Cancel sign-in", solid = false, modifier = Modifier.fillMaxWidth()) { OneClick.cancelWait(c) }
+                }
+            }
+            else if (!on) PillButton(if (OneClick.needsReconnect(c)) "Reconnect " + c.name else "Authorize " + c.name, modifier = Modifier.fillMaxWidth()) { OneClick.connect(c) }
             else if (!confirmOff) PillButton("Disconnect", solid = false, modifier = Modifier.fillMaxWidth()) { confirmOff = true }
             else ClassicCard {
                 Text("Disconnect " + c.name + "?", color = p.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)

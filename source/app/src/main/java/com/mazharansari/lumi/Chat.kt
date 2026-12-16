@@ -1076,6 +1076,32 @@ fun ChatPane(chat: Chat?, placeholder: String, navPad: Dp, dashed: Boolean = fal
     val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) atts.add(Attach.add(ctxA, u)) }
     val pickPdf = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) atts.add(Attach.add(ctxA, u)) }
     val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) { b -> if (b != null) atts.add(Attach.addBitmap(b)) }
+    // Real location attachment: permission first, then the phone's actual fix.
+    // On denial or no fix, nothing is attached and the toast says so — the old
+    // fake "Location: current" string (no GPS code at all) is gone.
+    fun attachLocation(loc: android.location.Location?) {
+        if (loc == null) { Toasts.show("Location not available yet — turn on GPS and try again"); return }
+        atts.removeAll { it.startsWith("Location:") }
+        atts.add("Location: " + String.format(java.util.Locale.US, "%.6f, %.6f", loc.latitude, loc.longitude) +
+            if (loc.hasAccuracy()) " (±" + loc.accuracy.toInt() + "m)" else "")
+        Toasts.show("Location attached")
+    }
+    fun fetchLocation() {
+        val lm = ctxA.getSystemService(Context.LOCATION_SERVICE) as? android.location.LocationManager
+        if (lm == null) { Toasts.show("Location not available on this phone"); return }
+        Toasts.show("Getting location…")
+        val last = runCatching { listOf(android.location.LocationManager.GPS_PROVIDER, android.location.LocationManager.NETWORK_PROVIDER)
+            .mapNotNull { lm.getLastKnownLocation(it) }.maxByOrNull { it.time } }.getOrNull()
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            val provider = if (runCatching { lm.isProviderEnabled(android.location.LocationManager.GPS_PROVIDER) }.getOrDefault(false))
+                android.location.LocationManager.GPS_PROVIDER else android.location.LocationManager.NETWORK_PROVIDER
+            runCatching { lm.getCurrentLocation(provider, null, ctxA.mainExecutor) { loc -> attachLocation(loc ?: last) } }
+                .onFailure { attachLocation(last) }
+        } else attachLocation(last)
+    }
+    val locPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
+        if (res.values.any { it }) fetchLocation() else Toasts.show("Location permission denied — nothing attached")
+    }
     val list = rememberLazyListState()
     val imeIns = WindowInsets.ime   // read only in layout lambdas below (frame-synced, no recomposition per IME frame)
     val composerHs = remember { mutableIntStateOf(0) }
@@ -1118,7 +1144,12 @@ fun ChatPane(chat: Chat?, placeholder: String, navPad: Dp, dashed: Boolean = fal
         AttachOpt("Files", Ic.Folder) { pickFile.launch(arrayOf("*/*")) },
         AttachOpt("PDF", Ic.Description) { pickPdf.launch(arrayOf("application/pdf")) },
         AttachOpt("Audio", Ic.GraphicEq) { pickFile.launch(arrayOf("audio/*")) },
-        AttachOpt("Location", Ic.LocationOn) { if ("Location: current" !in atts) atts.add("Location: current") },
+        AttachOpt("Location", Ic.LocationOn) {
+            val granted = listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                .any { ctxA.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+            if (granted) fetchLocation()
+            else locPerm.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+        },
         AttachOpt("Connectors", Ic.Blocks) { S.push(Screen.Page("connectors")) },
         AttachOpt("Web", Ic.Globe) { if ("Web search" !in atts) atts.add("Web search") },
         AttachOpt("Project", Ic.FolderOpen) { S.home(); S.tab = 1 },

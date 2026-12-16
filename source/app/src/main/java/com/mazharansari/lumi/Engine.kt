@@ -102,6 +102,18 @@ object Llm {
     private val NOT_CHAT = listOf("embed", "tts", "whisper", "image", "imagen", "veo", "aqa", "guard", "moderation", "rerank", "audio", "transcri", "learnlm", "orpheus", "playai", "computer-use", "-live", "native-audio", "distil")
     /** Providers with no free tier: their models are listed as paid (pickable, never auto-picked). */
     val PAID_ONLY = setOf("openai", "anthropic", "xai", "deepseek", "together", "perplexity")
+    /** True when running this selection can bill the user's own key. Auto is
+     *  labelled free, so Auto routing must never pick one of these — paid
+     *  models run only when the user picks that exact model manually.
+     *  OpenRouter is free only on ":free" ids; Gemini Pro bills when billing
+     *  is on, so it is paid here even though the provider has a free tier. */
+    fun paidSel(sel: String): Boolean {
+        val p = sel.substringBefore(":"); val m = sel.substringAfter(":")
+        if (p in PAID_ONLY) return true   // FreeModel.paid is exactly this set
+        if (p == "openrouter" && !m.endsWith(":free")) return true
+        if (p == "gemini" && m.contains("-pro")) return true
+        return false
+    }
 
     /** Models for the picker: free ones for free-tier providers, the real list (marked paid) for paid providers. */
     suspend fun freeModels(p: String): Result<List<FreeModel>> {
@@ -315,15 +327,17 @@ object Llm {
         "groq:groq/compound" to "groq:openai/gpt-oss-120b", "groq:groq/compound-mini" to "groq:openai/gpt-oss-20b")
     fun live(sel: String) = RETIRED[sel] ?: sel
     /**
-     * Ordered models to try, with automatic fallback built in (2026-12-14 fix).
-     * The pool is deep — manual pick, role pick, every connected provider's pick,
-     * default, extra cached models and known fallbacks — so one tool-list rejection
-     * plus one OpenRouter 502 can never end the reply the way the old two-candidate
-     * list did. Ordering follows the task: heavy work starts on a big model, a small
-     * ask on a small/fast one (ToolFix29.orderPool); a manual pick stays first.
-     * Antigravity: connector/tool work routes to a tool-capable model automatically
-     * (agy -p cannot run Axion tools), plain chat keeps agy first, and either way a
-     * failure falls through to the next model instead of stopping.
+     * Ordered models to try.
+     * Manual pick: ONLY that model (BUILD: chosen build agent first, manual
+     * model as its explicit fallback) — no silent switch to another model;
+     * if it fails, its own error shows. Sole exception: a manual pick that
+     * cannot see images, where a free vision model answers and a toast says so.
+     * Auto (no manual pick): a deep FREE-only ladder — role pick, every
+     * connected free provider's pick, default, extra cached models and known
+     * fallbacks — so one tool-list rejection plus one OpenRouter 502 can
+     * never end the reply. Paid models never join Auto (paidSel), so the
+     * "free" label is true. Ordering follows the task: heavy work starts on
+     * a big model, a small ask on a small/fast one (ToolFix29.orderPool).
      */
     fun candidates(manual: String?, role: Brain.BotRole, taskText: String = "",
                    needsTools: Boolean = false,
@@ -332,27 +346,43 @@ object Llm {
         val manualSel = manual?.takeIf { it.substringBefore(":") in con }?.let { live(it) }
         // Mazhar 2026-12-15: choose kiya hua model hi chale — manual pick par
         // koi doosra provider/model jawab nahi dega, fail ho to wahi error dikhe.
+        // So a manual pick returns ONLY itself: no silent fallback ladder
+        // behind it (the caller used to switch models with just a generic
+        // "Trying another model…" and the user never knew his pick failed).
         // One capability exception (PDF vision guard): a text-only / agy manual
         // pick physically cannot see an image, so vision work falls through to
-        // the Auto vision ladder instead of failing on that one candidate.
-        // Manual pick runs FIRST (never pushed behind routing/seeds); the
-        // Auto ladder stays behind it only as failover if it errors/rate-limits.
+        // the Auto vision ladder — and that switch is announced with a toast
+        // at the end of this function, never silent.
         val manualFirst = manualSel?.takeIf { !(needsVision &&
             (it.substringBefore(":") == AGY || !Attach.vision(it.substringAfter(":")))) }
         val agyManual = manualSel != null && manualSel.substringBefore(":") == AGY
+        // The chosen build agent (Antigravity / selected CLI agent / custom):
+        // AGY_SEL is its route slot; stream() swaps in the CLI/custom agent.
+        val agyAvailable = (AGY in con && CliAgents.selected() != "dsh") || CliAgents.readySelected() != null || (CliAgents.selected() == "custom" && !S.choice["acpCmd"].isNullOrBlank())
+        if (manualFirst != null) {
+            // BUILD: the chosen build agent does build work — a manual chat
+            // model must never bypass it. The manual model stays only as the
+            // explicit fallback if the build agent itself fails. Exception:
+            // image builds — the build agent route is text-only, so a
+            // vision-capable manual pick does it, announced by toast.
+            if (route == ToolFix29.Route.BUILD && agyAvailable && !needsVision)
+                return listOf(AGY_SEL, manualFirst).distinct()
+            if (route == ToolFix29.Route.BUILD && agyAvailable && needsVision)
+                Toasts.show("The build agent can't see images, so your selected model is doing this build.")
+            return listOf(manualFirst)
+        }
         // PDF workstreams 1+2 seeds: always in the ladder when their provider is
-        // connected, even if the picker cache is empty or the model carries the
-        // paid flag (xAI). Groq retired llama-3.3-70b-versatile, so live() maps
-        // that exact seed to Groq's recommended replacement instead of a 404.
+        // connected, even if the picker cache is empty. FREE models only: xAI
+        // seeds were removed — Auto is labelled free and must never bill a
+        // paid key behind the user's back. Groq retired llama-3.3-70b-versatile,
+        // so live() maps that exact seed to Groq's replacement instead of a 404.
         val toolSeeds = listOfNotNull(
             if ("gemini" in con) "gemini:gemini-2.5-flash" else null,
-            if ("groq" in con) live("groq:llama-3.3-70b-versatile") else null,
-            if ("xai" in con && Vault.keys("xai").isNotEmpty()) "xai:grok-3-mini" else null)
+            if ("groq" in con) live("groq:llama-3.3-70b-versatile") else null)
         val chatSeeds = listOfNotNull(
             if ("gemini" in con) "gemini:gemini-2.5-flash-lite" else null,
             if ("gemini" in con) "gemini:gemini-2.5-flash" else null,
-            if ("groq" in con) live("groq:llama-3.3-70b-versatile") else null,
-            if ("xai" in con && Vault.keys("xai").isNotEmpty()) "xai:grok-3-mini" else null)
+            if ("groq" in con) live("groq:llama-3.3-70b-versatile") else null)
         fun tinyChat(sel: String): Boolean {
             val m = sel.substringAfter(":").lowercase()
             return Regex("-(1b|3b|7b|8b|9b)(-|$|:)").containsMatchIn(m) ||
@@ -366,7 +396,9 @@ object Llm {
         // list AND known catalogue, so an empty cache never ends in
         // "none of the connected models can see images" while Gemini is connected.
         if (needsVision) {
-            pickerModels().filter { Attach.vision(it.id) }
+            // Free vision models only — paid OpenAI/Anthropic/xAI vision
+            // entries were removed so Auto can never bill them silently.
+            pickerModels().filter { Attach.vision(it.id) && !paidSel(it.provider + ":" + it.id) }
                 .sortedByDescending { ToolFix29.modelTier(it.id) }
                 .forEach { pool.add(it.provider + ":" + it.id) }
             for (p in con) when (p) {
@@ -375,15 +407,13 @@ object Llm {
                     pool.add("openrouter:meta-llama/llama-3.2-11b-vision-instruct:free") }
                 "groq" -> pool.add("groq:meta-llama/llama-4-scout-17b-16e-instruct")
                 "mistral" -> pool.add("mistral:pixtral-12b-2409")
-                "openai" -> pool.add("openai:gpt-4o-mini")
-                "anthropic" -> pool.add("anthropic:claude-3-5-haiku-latest")
-                "xai" -> pool.add("xai:grok-4")
             }
         }
         val liveCache = cache.filter { live(it.provider + ":" + it.id) == it.provider + ":" + it.id }
-        // Auto picks free models only; a paid provider's other models join only when
-        // that provider is the user's manual pick (never surprise-bill another one).
-        fun usable(m: FreeModel) = m.provider in con && (!m.paid || m.provider == manualSel?.substringBefore(":")) &&
+        // Auto picks free models only — no paid model ever joins this ladder,
+        // not even from the manual pick's provider (a manual pick returns
+        // earlier with only itself; this ladder is Auto / vision-exception).
+        fun usable(m: FreeModel) = m.provider in con && !paidSel(m.provider + ":" + m.id) &&
             (!needsTools || !ToolFix29.noToolModel(m.provider, m.id))
         Brain.pickModel(role, liveCache.filter { usable(it) })?.let { pool.add(it.provider + ":" + it.id) }
         for (p in con) {
@@ -391,13 +421,15 @@ object Llm {
             if (needsTools && ToolFix29.noToolModel(p, "")) continue
             Brain.pickModel(role, liveCache.filter { it.provider == p && usable(it) })
                 ?.let { pool.add(p + ":" + it.id) }
-            DEFAULTS[p]?.takeIf { !needsTools || !ToolFix29.noToolModel(p, it) }
+            // Provider defaults join Auto only when free: a paid-only
+            // provider's default (gpt-4o-mini, claude-haiku, grok…) bills.
+            DEFAULTS[p]?.takeIf { !paidSel("$p:$it") && (!needsTools || !ToolFix29.noToolModel(p, it)) }
                 ?.let { pool.add("$p:$it") }
             // Extra models of this provider: the ladder must survive several failures.
             liveCache.filter { it.provider == p && usable(it) }
                 .sortedByDescending { ToolFix29.modelTier(it.id) }
                 .take(4).forEach { pool.add(p + ":" + it.id) }
-            ToolFix29.FALLBACKS[p]?.filter { !needsTools || !ToolFix29.noToolModel(p, it) }
+            ToolFix29.FALLBACKS[p]?.filter { !paidSel("$p:$it") && (!needsTools || !ToolFix29.noToolModel(p, it)) }
                 ?.forEach { pool.add("$p:$it") }
         }
         if ("groq" in con) pool.add("groq:openai/gpt-oss-20b")
@@ -432,7 +464,6 @@ object Llm {
         // first choices when it was not already ordered first.
         val withManual = if (manualInPool != null && manualInPool !in ordered)
             ordered.take(2) + manualInPool + ordered.drop(2) else ordered
-        val agyAvailable = (AGY in con && CliAgents.selected() != "dsh") || CliAgents.readySelected() != null || (CliAgents.selected() == "custom" && !S.choice["acpCmd"].isNullOrBlank())
         val out = when (route) {
             ToolFix29.Route.BUILD ->
                 if (agyAvailable) listOf(AGY_SEL) + withManual else withManual
@@ -455,12 +486,11 @@ object Llm {
                 else -> withManual
             }
         }
-        // PDF fix: Gemini keeps its interleaved priority on tool routes too
-        // (extra_body rejection fixed in Agent22). xai/Grok joins Auto only as
-        // last-resort fallback when a saved key exists and free models fail.
-        val xaiFallback = if ("xai" in con && Vault.keys("xai").isNotEmpty() &&
-            out.none { it.substringBefore(":") == "xai" }) listOf("xai:grok-4") else emptyList()
-        var base = (out + xaiFallback).distinct()
+        // No paid last-resort fallback: the old xai:grok-4 tail billed the
+        // user's xAI key under a "free" Auto label. Final safety net — any
+        // paid selection that reaches this Auto ladder is dropped here, so a
+        // future seed/default cannot silently start billing either.
+        var base = out.distinct().filter { it == AGY_SEL || !paidSel(it) }
         // Vision guard (PDF workstream 5): needsVision NEVER routes to agy or a
         // text-only model, whatever route/ordering produced the list above.
         if (needsVision) base = base.filter { it != AGY_SEL &&
@@ -469,7 +499,7 @@ object Llm {
             needsTools -> toolSeeds
             route == ToolFix29.Route.CHAT -> chatSeeds
             else -> emptyList()
-        }.filter { !needsVision || Attach.vision(it.substringAfter(":")) }
+        }.filter { !paidSel(it) && (!needsVision || Attach.vision(it.substringAfter(":"))) }
         // Model-only cooldown stays honoured inside the guaranteed block.
         val guaranteed = guaranteed0.filter { !cooling(it) } +
             guaranteed0.filter { cooling(it) }
@@ -494,6 +524,12 @@ object Llm {
         if (agyAvailable && !needsVision && AGY_SEL !in picked) {
             if (picked.size >= 8) picked[picked.lastIndex] = AGY_SEL else picked.add(AGY_SEL)
         }
+        // The one manual-bypass left (vision capability) is announced, never
+        // silent: the user's pick cannot see images, so a free vision model
+        // answers this reply instead.
+        if (manualSel != null && manualFirst == null && picked.isNotEmpty())
+            Toasts.show("Your selected model can't see images, so " +
+                picked.first().substringAfter(":") + " is answering this one.")
         return picked
     }
 
@@ -501,8 +537,16 @@ object Llm {
         freeModels(p).onSuccess { l ->
             put(p, l)
             if (l.isEmpty()) Toasts.show("Key saved. This provider listed no models.")
-            else { lastListError = null; Toasts.show("Connected · " + l.size + (if (p in PAID_ONLY) " paid models - pick one in the model menu" else " free models") + (if (!S.model.contains(":")) " · Auto is ready" else "")) }
-        }.onFailure { lastListError = it.message; Toasts.show("Key saved. Model list failed (" + (it.message ?: "") + "); Auto will use " + (DEFAULTS[p] ?: "a default model")) }
+            else { lastListError = null
+                // Count only models Auto may really run for free; a paid
+                // provider's models are pickable manually, never Auto.
+                val free = l.count { !paidSel(it.provider + ":" + it.id) }
+                Toasts.show("Connected · " + (if (free > 0) free.toString() + " free models" +
+                    (if (!S.model.contains(":")) " · Auto is ready" else "")
+                    else l.size.toString() + " paid models - pick one in the model menu, Auto never bills them")) }
+        }.onFailure { lastListError = it.message; Toasts.show("Key saved. Model list failed (" + (it.message ?: "") + ")" +
+            (DEFAULTS[p]?.takeIf { !paidSel("$p:$it") }?.let { "; Auto will use " + it }
+                ?: "; pick a model in the model menu")) }
     }
 
     fun stripThink(s: String): String {

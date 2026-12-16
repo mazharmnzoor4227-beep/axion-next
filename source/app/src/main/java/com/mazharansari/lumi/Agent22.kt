@@ -65,6 +65,9 @@ object ToolRun {
      *  30+ MCP/connector/Linux schemas into every call is what made Groq answer
      *  400 tool_use_failed and free models reject the whole request. */
     val RESEARCH_TOOLS = setOf("web_search", "web_fetch", "memory", "update_self")
+    /** Web tools the "Web search" toggle (S.flag "websearch") actually gates: OFF = none of
+     *  these is offered to the model, in any bot or route. */
+    val WEB_TOOLS = setOf("web_search", "web_fetch", "browser_scrape", "open_browser", "web_scrape_leads")
     private val RESEARCH_WORDS = listOf("research", "tahqeeq", "trending", "trend", "latest",
         "news", "youtube", "viral", "web search", "search karo", "dhundo", "dhoondo",
         "current", "aaj kal", "abhi kya", "report banao")
@@ -83,7 +86,10 @@ object ToolRun {
                 .filter { (slug, name) -> pl.contains(slug) || pl.contains(name.lowercase()) }
                 .map { it.first }.toSet()
         val projectNamed = researchTurn && PROJECT_WORDS.any { pl.contains(it) }
-        val scopeKey = (botId ?: "") + "|" + route + "|" +
+        val webOn = S.flag("websearch", true)
+        // The web toggle is part of the cache key, so switching it off/on takes
+        // effect on the very next message, not after the 30s cache expires.
+        val scopeKey = (botId ?: "") + "|" + route + "|web:" + webOn + "|" +
             if (researchTurn) "research:" + namedConnectors.sorted().joinToString(",") +
                 if (projectNamed) "+project" else "" else "full"
         // Building the full catalog every message made replies stick; 30s cache.
@@ -117,16 +123,24 @@ object ToolRun {
         // web_search, web_fetch, memory and self (update_self) only, plus the
         // tools of a connector the user explicitly named in this message, plus
         // project file tools when a project/file deliverable is explicitly asked.
+        // Designer/Motion/Video really get generate_image (ImageGen.allowed) and every
+        // specialist really gets load_skill/read_skill_file — the prompt promises both,
+        // so the scope must not filter them out (generate_image does not start with
+        // "image", which is how it used to vanish for exactly those three bots).
         val specialistScope = when (botId) {
-            "expert-video" -> setOf("video_edit", "linux_shell", "install_github_toolpack", "project_write_files", "project_preview", "present_file", "web_search", "update_self")
-            "expert-motion" -> setOf("motion_render", "video_edit", "design_svg_render", "sculta_render", "linux_shell", "install_github_toolpack", "project_write_files", "project_preview", "present_file", "update_self")
-            "expert-designer" -> setOf("design_svg_render", "sculta_render", "project_write_files", "project_preview", "present_file", "present_pdf", "linux_shell", "update_self")
-            "expert-leads" -> setOf("web_scrape_leads", "web_search", "web_fetch", "project_write_files", "present_file", "present_pdf", "linux_shell", "update_self")
-            "expert-writer" -> setOf("web_search", "web_fetch", "project_write_files", "present_file", "present_pdf", "update_self")
+            "expert-video" -> setOf("video_edit", "linux_shell", "install_github_toolpack", "project_write_files", "project_preview", "present_file", "web_search", "update_self", "generate_image", "load_skill", "read_skill_file")
+            "expert-motion" -> setOf("motion_render", "video_edit", "design_svg_render", "sculta_render", "linux_shell", "install_github_toolpack", "project_write_files", "project_preview", "present_file", "update_self", "generate_image", "load_skill", "read_skill_file")
+            "expert-designer" -> setOf("design_svg_render", "sculta_render", "project_write_files", "project_preview", "present_file", "present_pdf", "linux_shell", "update_self", "generate_image", "load_skill", "read_skill_file")
+            "expert-leads" -> setOf("web_scrape_leads", "web_search", "web_fetch", "project_write_files", "present_file", "present_pdf", "linux_shell", "update_self", "load_skill", "read_skill_file")
+            "expert-writer" -> setOf("web_search", "web_fetch", "project_write_files", "present_file", "present_pdf", "update_self", "load_skill", "read_skill_file")
             else -> null
         }
-        val out = if (researchTurn) deduped.filter { t ->
+        val scoped = if (researchTurn) deduped.filter { t ->
             t.name in RESEARCH_TOOLS ||
+                // generate_image/load_skill stay in a research turn too: the system
+                // prompt tells the bot it has them, so they must actually be sent.
+                // (ImageGen/Skills only create them for bots allowed to use them.)
+                t.name in setOf("generate_image", "load_skill", "read_skill_file") ||
                 (namedConnectors.isNotEmpty() && ToolFix29.isConnectorTool(t) &&
                     namedConnectors.any { slug ->
                         t.name.startsWith("mcp_" + slug + "_") ||
@@ -135,9 +149,13 @@ object ToolRun {
                     "present_file", "present_pdf"))
         } else if (specialistScope != null && route != ToolFix29.Route.CONNECTOR) {
             deduped.filter { t ->
-                t.name in specialistScope || t.name.startsWith("image") || t.name.startsWith("memory")
+                t.name in specialistScope || t.name.startsWith("memory") ||
+                    t.name in setOf("generate_image", "load_skill", "read_skill_file")
             }
         } else deduped
+        // Web search OFF is real: no web tool reaches the model, whatever the
+        // bot/route scope above allowed.
+        val out = if (webOn) scoped else scoped.filter { it.name !in WEB_TOOLS }
         toolsCache = System.currentTimeMillis() to out; toolsCacheBot = scopeKey
         return out
     }

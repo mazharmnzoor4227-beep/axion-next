@@ -82,7 +82,10 @@ class MainActivity : ComponentActivity() {
                 androidx.lifecycle.Lifecycle.Event.ON_DESTROY -> { rec.cancel(); job.cancel() }; else -> {} } })
         setContentView(androidx.compose.ui.platform.ComposeView(this).apply { setParentCompositionContext(rec); setContent { AppRoot() } })
     }
-    override fun onStart() { super.onStart(); S.foreground = true; runCatching { Notify29.onAppForeground() } }
+    override fun onStart() { super.onStart(); S.foreground = true; runCatching { Notify29.onAppForeground() }
+        // Back from a browser sign-in without approving must not leave a stuck
+        // "Installing…/Waiting" row (Mazhar 2026-12-16).
+        runCatching { OneClick.onAppResume(); Links.onAppResume() } }
     override fun onStop() { super.onStop(); S.foreground = false; runCatching { Notify29.onAppBackground() }; S.save(); S.saveNow() }
     override fun onNewIntent(intent: android.content.Intent) { super.onNewIntent(intent); if (!OpenRouterAuth.handle(intent.data)) McpOAuth.handle(intent.data) }
 }

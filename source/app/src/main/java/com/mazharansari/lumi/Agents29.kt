@@ -64,20 +64,41 @@ object CliAgents {
         return failed[id] != true && s != "Not installed" && s != "Linux not set up" &&
             s != "Install failed" && s != "Needs repair" && s != "Checking…" && s != "Installing…" }
 
-    val testState = mutableStateMapOf<String, String>()  // id -> Testing… / OK: … / failed reason
+    val testState = mutableStateMapOf<String, String>()  // id -> Testing… / Working… / Not working yet…
+    /** A test pass is persisted so "Use for builds" survives a restart; it is
+     *  cleared the moment a key changes or a re-test fails. Saving a key or
+     *  installing the binary alone NEVER counts as connected/ready. */
+    fun testPassed(id: String): Boolean =
+        testState[id]?.startsWith("Working") == true || S.choice["agentTestOk:" + id] != null
+    private fun clearTest(id: String) { testState.remove(id); S.choice.remove("agentTestOk:" + id); S.save() }
     fun loginCmd(a: CliAgent) = when (a.id) {
         "claude" -> "claude"; "codex" -> "codex login"; "opencode" -> "opencode auth login"
         "gemini-cli" -> "gemini"; "qwen" -> "qwen"; else -> a.bin + " --help" }
     /** Real end-to-end proof the model answers through this agent, with the
-     *  saved provider keys exported exactly like a build run. */
+     *  saved provider keys exported exactly like a build run. "Working" only
+     *  when the process exits 0 AND the reply carries the exact OK marker on
+     *  its own line — error text printed with a non-zero (or even zero) exit
+     *  is a failed test, never a pass. */
     suspend fun test(a: CliAgent) {
         if (testState[a.id] == "Testing…") return
         testState[a.id] = "Testing…"
         testState[a.id] = try {
             val out = run(a, "You are being connection-tested from Axion. Reply with exactly: OK",
-                listOf("user" to "Reply with exactly: OK"), null)
-            "Working — agent replied: " + out.replace("\n", " ").take(80)
-        } catch (e: Throwable) { "Not working yet: " + (e.message ?: "no reply").take(160) }
+                listOf("user" to "Reply with exactly: OK"), null, strictExit = true)
+            val marker = out.lines().any {
+                it.trim().trim('*', '`', '>', ' ').trimEnd('.') == "OK" }
+            if (marker) {
+                S.choice["agentTestOk:" + a.id] = System.currentTimeMillis().toString(); S.save()
+                "Working — agent replied OK (test passed)."
+            } else {
+                clearTest(a.id)
+                "Not working yet: agent answered but did not confirm OK, so the key/login is not verified. It said: " +
+                    out.replace("\n", " ").take(140)
+            }
+        } catch (e: Throwable) {
+            clearTest(a.id)
+            "Not working yet: " + (e.message ?: "no reply").take(160)
+        }
     }
     /** OpenCode connect inside the app (Mazhar 2026-12-15: no Terminal).
      *  Writes the same auth.json `opencode auth login` writes, merging with
@@ -95,18 +116,24 @@ object CliAgents {
         val root = runCatching { org.json.JSONObject(f.readText()) }.getOrDefault(org.json.JSONObject())
         root.put(ocProvider(provider), org.json.JSONObject().put("type", "api").put("key", k))
         f.writeText(root.toString(2)); runCatching { f.setReadable(false, false); f.setReadable(true, true); f.setWritable(true, true) }
+        // A new/changed key invalidates any earlier test pass.
+        clearTest("opencode")
         // Prove OpenCode itself sees the credential, not just our file write.
+        // This still does NOT verify the key works — only Test agent does.
         val r = Linux.exec("opencode auth list 2>&1 | head -20", 60)
         if (r.second.contains("postinstall", true)) error("OpenCode still needs repair — tap Repair on its row first")
-        "Connected to OpenCode: " + ocProvider(provider) + ". Now tap Test agent."
+        "Key saved for " + ocProvider(provider) + " — not verified yet. Tap Test agent below: " +
+            "it counts as Connected, and Use for builds appears, only after that test passes."
     }
-    /** One tap: connect every saved provider key to OpenCode. */
+    /** One tap: save every saved provider key into OpenCode (still unverified
+     *  until Test agent passes). */
     suspend fun connectSavedToOpenCode(): String {
         val ids = listOf("anthropic","openai","gemini","openrouter","groq","xai","deepseek")
             .filter { Vault.keys(it).isNotEmpty() }
         if (ids.isEmpty()) error("No saved provider key yet — paste one below or add a key in Providers")
         ids.forEach { connectOpenCode(it, Vault.keys(it).first()) }
-        return "Connected saved keys to OpenCode: " + ids.joinToString(", ") + ". Now tap Test agent."
+        return "Keys saved for OpenCode: " + ids.joinToString(", ") + " — not verified yet. " +
+            "Tap Test agent below: Connected / Use for builds only after that test passes."
     }
     fun selected(): String = S.choice["buildAgent"] ?: "antigravity"
     fun select(id: String) { S.choice["buildAgent"] = id; S.save() }
@@ -214,7 +241,8 @@ object CliAgents {
 
     /** One build/chat run through the selected CLI agent in /projects/<slug>. */
     suspend fun run(a: CliAgent, system: String, history: List<Pair<String, Any>>,
-                    buildProject: String?, onProgress: ((String) -> Unit)? = null): String =
+                    buildProject: String?, onProgress: ((String) -> Unit)? = null,
+                    strictExit: Boolean = false): String =
         withContext(Dispatchers.IO) {
             Linux.refresh()
             if (!Linux.installed || !installedOnDisk(a))
@@ -248,6 +276,10 @@ object CliAgents {
             }
             promptFile.delete()
             val clean = out.replace(Regex("\\u001B\\[[0-9;?]*[ -/]*[@-~]"), "").trim()
+            // Test runs are strict: a non-zero exit is a failure even when the
+            // agent printed error text (that text is the reason, not a reply).
+            if (strictExit && code != 0) error(a.name + " test failed (exit " + code + ")" +
+                if (clean.isNotBlank()) ": " + clean.replace("\n", " ").take(160) else ". " + a.auth)
             if (code != 0 && clean.isBlank()) error(a.name + " could not answer (exit " + code + "). " + a.auth)
             if (clean.isBlank()) error(a.name + " returned nothing. " + a.auth)
             clean.takeLast(12000)
@@ -409,14 +441,21 @@ fun AgentSetupSheet(a: CliAgent, onDismiss: () -> Unit) {
             test?.takeIf { it != "Testing…" }?.let {
                 Text(it, color = if (it.startsWith("Working")) p.green else p.danger,
                     fontSize = 13.sp, lineHeight = 18.sp, modifier = Modifier.padding(top = 8.dp)) }
+            if (test == null && CliAgents.testPassed(a.id))
+                Text("Test passed earlier — this agent is verified working. Re-run Test agent any time to check again.",
+                    color = p.green, fontSize = 13.sp, lineHeight = 18.sp, modifier = Modifier.padding(top = 8.dp))
             Spacer(Modifier.height(14.dp))
             Text("4 · Make it your build agent. Build work then runs through " + a.name +
                 " inside Axion Linux in /projects/<your project>: Axion writes the prompt, exports your saved keys only for that run, streams its progress into the chat, and the files it creates appear in Artifacts. Normal chat still uses your fast model.",
                 color = p.text, fontSize = 14.sp, lineHeight = 19.sp)
-            val setupDone = test?.startsWith("Working") == true ||
-                (a.id == "opencode" && CliAgents.ocConnected().isNotEmpty())
-            if (!setupDone) Text("Use for builds appears after setup + Test agent passes — no fake ready state.",
-                color = p.muted, fontSize = 13.sp, modifier = Modifier.padding(top = 10.dp))
+            // Use for builds ONLY after a real test pass — a saved key in
+            // auth.json (OpenCode) or an installed binary is not "connected".
+            val setupDone = CliAgents.testPassed(a.id)
+            if (!setupDone) Text(
+                if (CliAgents.selected() == a.id)
+                    "This agent is selected for builds but has NOT passed Test agent yet — run the test above to verify it really works."
+                else "Use for builds appears only after Test agent passes — saving a key alone is not Connected, no fake ready state.",
+                color = p.muted, fontSize = 13.sp, lineHeight = 18.sp, modifier = Modifier.padding(top = 10.dp))
             Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (CliAgents.selected() == a.id) PillButton("Build agent ✓", solid = false) {}
                 else if (setupDone) PillButton("Use for builds") {
@@ -438,10 +477,17 @@ private fun OpenCodeConnectCard() {
     var msg by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     val connected = CliAgents.ocConnected()
-    if (connected.isNotEmpty()) Text("OpenCode connected: " + connected.joinToString(", "),
-        color = p.green, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
+    // auth.json entries are only saved keys. "Connected" (green) is claimed
+    // solely after Test agent passes; before that it says not verified.
+    if (connected.isNotEmpty()) Text(
+        if (CliAgents.testPassed("opencode"))
+            "OpenCode connected (test passed) — key saved for: " + connected.joinToString(", ")
+        else "Key saved for: " + connected.joinToString(", ") +
+            " — not verified yet. Run Test agent below; only a pass counts as Connected.",
+        color = if (CliAgents.testPassed("opencode")) p.green else p.muted,
+        fontSize = 13.sp, lineHeight = 18.sp, modifier = Modifier.padding(top = 6.dp))
     Row(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        PillButton(if (busy) "Connecting…" else "Connect saved keys") {
+        PillButton(if (busy) "Saving…" else "Save saved keys") {
             if (!busy) { busy = true; scope.launch {
                 msg = runCatching { CliAgents.connectSavedToOpenCode() }
                     .getOrElse { it.message ?: "Connect failed" }; busy = false } } }
@@ -460,13 +506,14 @@ private fun OpenCodeConnectCard() {
         shape = RoundedCornerShape(14.dp), colors = fieldColors())
     Row(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        PillButton(if (busy) "Connecting…" else "Connect") {
+        PillButton(if (busy) "Saving…" else "Save key") {
             if (!busy && key.isNotBlank()) { busy = true; scope.launch {
                 msg = runCatching { CliAgents.connectOpenCode(provider, key) }
                     .getOrElse { it.message ?: "Connect failed" }
-                if (msg.startsWith("Connected")) key = ""; busy = false } } }
+                if (msg.startsWith("Key saved")) key = ""; busy = false } } }
         if (busy) CircularProgressIndicator(Modifier.size(18.dp), color = p.text, strokeWidth = 2.dp)
     }
-    if (msg.isNotBlank()) Text(msg, color = if (msg.startsWith("Connected")) p.green else p.danger,
+    // Saved-but-unverified is muted, never green "connected"; errors are danger.
+    if (msg.isNotBlank()) Text(msg, color = if (msg.startsWith("Key")) p.muted else p.danger,
         fontSize = 13.sp, lineHeight = 18.sp, modifier = Modifier.padding(top = 8.dp))
 }

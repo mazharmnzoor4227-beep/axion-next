@@ -128,7 +128,7 @@ fun brandSlug(raw: String): String {
     val n = raw.lowercase().replace(Regex("[^a-z0-9+]"), "")
     val alias = mapOf("mondaycom" to "monday", "huggingface" to "huggingface", "vscode" to "vscode", "visualstudiocode" to "vscode",
         "nodejs" to "nodedotjs", "node" to "nodedotjs", "c++" to "cplusplus", "golang" to "go", "postgres" to "postgresql",
-        "google" to "google", "googlegemini" to "gemini", "gemini" to "gemini", "grok" to "xai", "twitter" to "x",
+        "google" to "google", "googleyoutube" to "youtube", "googleslides" to "googleslides", "googlegemini" to "gemini", "gemini" to "gemini", "grok" to "xai", "twitter" to "x",
         "mcp" to "modelcontextprotocol", "modelcontextprotocol" to "modelcontextprotocol", "copilot" to "githubcopilot")
     val s = alias[n] ?: n
     return if (BrandMarks.all.containsKey(s) || Logos[s] != null) s else ""
