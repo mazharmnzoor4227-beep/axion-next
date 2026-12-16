@@ -233,10 +233,17 @@ object ConnectorAgent {
         "hubspot" to Api("https://api.hubapi.com", { t, _ -> bearer(t) }), "todoist" to Api("https://api.todoist.com/api/v1", { t, _ -> bearer(t) }),
         "trello" to Api("https://api.trello.com/1", { _, _ -> emptyMap() }, { t -> "key=" + t.substringBefore(":") + "&token=" + t.substringAfter(":") }),
         "telegram" to Api("https://api.telegram.org", { _, _ -> emptyMap() }),
-        // Google Workspace family: one broker OAuth token (oauth_google) serves all three.
+        // Google family: one broker OAuth token (oauth_google) serves every Google service below.
         "gmail" to Api("https://gmail.googleapis.com/gmail/v1", { t, _ -> bearer(t) }, hint = "Paths like /users/me/messages?maxResults=10, /users/me/messages/{id}, /users/me/profile. Send mail with gmail_write POST /users/me/messages/send body {\"raw\":\"<base64url RFC822 message>\"}."),
         "googledrive" to Api("https://www.googleapis.com/drive/v3", { t, _ -> bearer(t) }, hint = "Paths like /files?pageSize=20&fields=files(id,name,mimeType,modifiedTime), /files/{id}?alt=media, /about?fields=user,storageQuota."),
         "googlecalendar" to Api("https://www.googleapis.com/calendar/v3", { t, _ -> bearer(t) }, hint = "Paths like /calendars/primary/events?timeMin=<RFC3339>&singleEvents=true&orderBy=startTime, /users/me/calendarList. Create events with googlecalendar_write POST /calendars/primary/events."),
+        "googledocs" to Api("https://docs.googleapis.com/v1", { t, _ -> bearer(t) }, hint = "Paths like /documents/{id}. Create with googledocs_write POST /documents body {\"title\":\"...\"}; edit with POST /documents/{id}:batchUpdate."),
+        "googlesheets" to Api("https://sheets.googleapis.com/v4", { t, _ -> bearer(t) }, hint = "Paths like /spreadsheets/{id}/values/{range}. Create POST /spreadsheets; append POST /spreadsheets/{id}/values/{range}:append?valueInputOption=USER_ENTERED body {\"values\":[[...]]}."),
+        "googleslides" to Api("https://slides.googleapis.com/v1", { t, _ -> bearer(t) }, hint = "Paths like /presentations/{id}. Create POST /presentations body {\"title\":\"...\"}; edit POST /presentations/{id}:batchUpdate."),
+        "googlecontacts" to Api("https://people.googleapis.com/v1", { t, _ -> bearer(t) }, hint = "Paths like /people/me/connections?personFields=names,emailAddresses,phoneNumbers&pageSize=50, /people:searchContacts?query=<name>&readMask=names,emailAddresses,phoneNumbers. Create POST /people:createContact."),
+        "googletasks" to Api("https://tasks.googleapis.com/tasks/v1", { t, _ -> bearer(t) }, hint = "Paths like /users/@me/lists, /lists/{tasklistId}/tasks. Create task POST /lists/{tasklistId}/tasks body {\"title\":\"...\"}."), 
+        "googleforms" to Api("https://forms.googleapis.com/v1", { t, _ -> bearer(t) }, hint = "Paths like /forms/{id}, /forms/{id}/responses. Create POST /forms body {\"info\":{\"title\":\"...\"}}; edit POST /forms/{id}:batchUpdate."),
+        "googleyoutube" to Api("https://www.googleapis.com/youtube/v3", { t, _ -> bearer(t) }, hint = "Paths like /channels?part=snippet,statistics&mine=true, /playlists?part=snippet,contentDetails&mine=true, /search?part=snippet&q=<query>&type=video&maxResults=10, /videos?part=snippet,statistics&id=<id>."),
     )
     /** Broker OAuth family of a connector slug (mirrors Links.family in Ui21; Engine.Broker.family
      *  only knows github/google, so the full map lives with the consumers). */
@@ -282,7 +289,10 @@ object ConnectorAgent {
             .map { Triple(it.slug, it.name, it.name) }
         val google = if (Links.connected("google") || Links.connected("gmail"))
             listOf(Triple("gmail", "Gmail", "Gmail"), Triple("googledrive", "Google Drive", "Google Drive"),
-                Triple("googlecalendar", "Google Calendar", "Google Calendar")) else emptyList()
+                Triple("googlecalendar", "Google Calendar", "Google Calendar"), Triple("googledocs", "Google Docs", "Google Docs"),
+                Triple("googlesheets", "Google Sheets", "Google Sheets"), Triple("googleslides", "Google Slides", "Google Slides"),
+                Triple("googlecontacts", "Google Contacts", "Google Contacts"), Triple("googletasks", "Google Tasks", "Google Tasks"),
+                Triple("googleforms", "Google Forms", "Google Forms"), Triple("googleyoutube", "YouTube", "YouTube")) else emptyList()
         return (catalog + google).flatMap { (slug, name, group) ->
         val api = apis.getValue(slug)
         val base = (if (slug == "linear") "Linear GraphQL: POST path 'graphql' with body {\"query\":...}." else "Base URL " + api.base + ".") +

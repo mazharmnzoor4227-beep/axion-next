@@ -40,9 +40,15 @@ const PROVIDERS = {
   google: {
     authorize: "https://accounts.google.com/o/oauth2/v2/auth",
     token: "https://oauth2.googleapis.com/token",
-    // Write scopes (2026-12-15): the agent must be able to send mail, create Drive files and
-    // add calendar events, not only read. drive.file = files the app creates/opens, not all Drive.
-    scope: "openid email profile https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/calendar.events",
+    // Full Google family (2026-12-16, Mazhar order): one sign-in covers Gmail, Calendar, Drive,
+    // Docs, Sheets, Slides, Contacts (People), Tasks, Forms and YouTube. The Google Cloud project
+    // (axion-517915) must have these APIs enabled: Gmail, Calendar, Drive, Docs, Sheets, Slides,
+    // People, Tasks, Forms, YouTube Data API v3. Until an API is enabled there, that service's
+    // calls fail honestly in the app; nothing is shown connected without a verified token.
+    // drive = full Drive (read existing files too, not only app-created ones); calendar = full
+    // calendar access incl. calendar list. Sensitive/restricted scopes need Google verification
+    // for public users; project test users connect without it.
+    scope: "openid email profile https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/documents https://www.googleapis.com/auth/spreadsheets https://www.googleapis.com/auth/presentations https://www.googleapis.com/auth/contacts https://www.googleapis.com/auth/tasks https://www.googleapis.com/auth/forms.body https://www.googleapis.com/auth/forms.responses.readonly https://www.googleapis.com/auth/youtube https://www.googleapis.com/auth/youtube.upload",
     id: (env) => env.GOOGLE_CLIENT_ID, secret: (env) => env.GOOGLE_CLIENT_SECRET,
     extra: { access_type: "offline", prompt: "consent" },
   },

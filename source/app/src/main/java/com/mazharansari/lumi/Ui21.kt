@@ -166,12 +166,16 @@ object Links {
         slug in setOf("slack", "figma", "asana", "hubspot", "discord") -> slug
         else -> null
     }
-    /** Every slug one family sign-in switches on (Google = Workspace: Gmail/Drive/Calendar). */
+    /** Every slug one family sign-in switches on (Google = Gmail, Drive, Calendar, Docs, Sheets,
+     *  Slides, Contacts, Tasks, Forms, YouTube — one grant, each verified on its own endpoint). */
     fun familySlugs(fam: String): List<String> =
-        if (fam == "google") listOf("google", "gmail", "googledrive", "googlecalendar") else listOf(fam)
+        if (fam == "google") listOf("google", "gmail", "googledrive", "googlecalendar", "googledocs",
+            "googlesheets", "googleslides", "googlecontacts", "googletasks", "googleforms", "googleyoutube")
+        else listOf(fam)
     /** Slugs that can be "connected" through the broker / bot-token route. A token saved by an
      *  older version for any other catalog service still does not resurrect a duplicate. */
-    val brokerSlugs = setOf("github", "google", "gmail", "googledrive", "googlecalendar",
+    val brokerSlugs = setOf("github", "google", "gmail", "googledrive", "googlecalendar", "googledocs",
+        "googlesheets", "googleslides", "googlecontacts", "googletasks", "googleforms", "googleyoutube",
         "slack", "figma", "asana", "hubspot", "discord", "telegram")
     /** Pasted/bot token first, then this slug's OAuth token, then the family OAuth token. */
     fun tokenOf(slug: String): String? = Vault.key("tok_" + slug) ?: Vault.key("oauth_" + slug)
@@ -212,6 +216,27 @@ object Links {
         TokenSpec("googlecalendar", "", "Calendar through Google Workspace sign-in.") { t ->
             get("https://www.googleapis.com/calendar/v3/users/me/calendarList?maxResults=1", bearer(t))
             "" },
+        // Docs/Sheets/Slides/Forms have no identity endpoint, so their check reads the token's
+        // granted scopes from Google tokeninfo: the service only counts connected when Google
+        // actually granted its scope. Contacts/Tasks/YouTube verify on their own endpoints.
+        TokenSpec("googledocs", "", "Docs through Google sign-in.") { t ->
+            if ("auth/documents" !in get("https://oauth2.googleapis.com/tokeninfo?access_token=" + t, emptyMap()).optString("scope"))
+                error("Token rejected (Docs scope not granted, reconnect Google)"); "" },
+        TokenSpec("googlesheets", "", "Sheets through Google sign-in.") { t ->
+            if ("auth/spreadsheets" !in get("https://oauth2.googleapis.com/tokeninfo?access_token=" + t, emptyMap()).optString("scope"))
+                error("Token rejected (Sheets scope not granted, reconnect Google)"); "" },
+        TokenSpec("googleslides", "", "Slides through Google sign-in.") { t ->
+            if ("auth/presentations" !in get("https://oauth2.googleapis.com/tokeninfo?access_token=" + t, emptyMap()).optString("scope"))
+                error("Token rejected (Slides scope not granted, reconnect Google)"); "" },
+        TokenSpec("googleforms", "", "Forms through Google sign-in.") { t ->
+            if ("auth/forms.body" !in get("https://oauth2.googleapis.com/tokeninfo?access_token=" + t, emptyMap()).optString("scope"))
+                error("Token rejected (Forms scope not granted, reconnect Google)"); "" },
+        TokenSpec("googlecontacts", "", "Contacts through Google sign-in.") { t ->
+            get("https://people.googleapis.com/v1/people/me?personFields=names,emailAddresses", bearer(t)); "" },
+        TokenSpec("googletasks", "", "Tasks through Google sign-in.") { t ->
+            get("https://tasks.googleapis.com/tasks/v1/users/@me/lists?maxResults=1", bearer(t)); "" },
+        TokenSpec("googleyoutube", "", "YouTube through Google sign-in.") { t ->
+            get("https://www.googleapis.com/youtube/v3/channels?part=id&mine=true", bearer(t)); "" },
         TokenSpec("slack", "https://api.slack.com/apps", "Slack sign-in through the Axion broker.") { t ->
             val o = get("https://slack.com/api/auth.test", bearer(t))
             if (!o.optBoolean("ok")) error("Token rejected (" + o.optString("error", "invalid_auth") + ")")
@@ -276,7 +301,8 @@ object Links {
             .onFailure { e -> val m = e.message.orEmpty()
                 val definite = m.contains("HTTP 401") || m.contains("invalid_auth") || m.contains("token_revoked") ||
                     m.startsWith("Cloudflare token is") || m.startsWith("Token rejected (no") ||
-                    (slug in setOf("figma", "vercel", "cloudflare") && m.contains("HTTP 403"))
+                    (slug in setOf("figma", "vercel", "cloudflare") && m.contains("HTTP 403")) ||
+                    ((slug == "gmail" || slug.startsWith("google")) && m.contains("HTTP 403"))
                 if (definite) state[slug] = "bad" }
     }
 
@@ -380,7 +406,7 @@ object Links {
         if (brokerOn.isNotEmpty()) {
             sb.append("Connected connectors you can use right now (already authorized; their tools are in your function list):\n")
             brokerOn.forEach { (sl, nm) ->
-                val tools = if (sl == "google") "gmail_read, gmail_write, googledrive_read, googledrive_write, googlecalendar_read, googlecalendar_write"
+                val tools = if (sl == "google") "gmail_read/write, googledrive_read/write, googlecalendar_read/write, googledocs_read/write, googlesheets_read/write, googleslides_read/write, googlecontacts_read/write, googletasks_read/write, googleforms_read/write, googleyoutube_read/write"
                     else sl + "_read, " + sl + "_write"
                 sb.append("- " + nm + ": " + tools + ". For " + nm + " work, call these tools and do it for real " +
                     "(search/fetch first for existing ids; writes ask approval). Never say " + nm +
@@ -476,7 +502,7 @@ fun ConnectSheet(slug: String, name: String, onDismiss: () -> Unit) {
                 Text(when {
                     on -> name + " is connected" + (S.choice["connName:" + slug]?.let { " as $it" } ?: "") +
                         ". The agent can use it in chat and bots; writes ask you first."
-                    slug == "google" -> "Tap Connect and Google's authorize page opens. Approve there and Gmail, Drive and Calendar work in chat and bots."
+                    slug == "google" -> "Tap Connect and Google's authorize page opens. Approve there and Gmail, Drive, Calendar, Docs, Sheets, Slides, Contacts, Tasks, Forms and YouTube work in chat and bots."
                     slug == "discord" -> "Tap Connect and Discord's authorize page opens. User sign-in shows your account and servers; reading or sending channel messages needs a bot, which Discord does not issue through sign-in."
                     else -> "Tap Connect and " + name + "'s authorize page opens. Approve there and you return here connected."
                 }, color = p.muted, fontSize = 13.sp, lineHeight = 18.sp, modifier = Modifier.padding(vertical = 8.dp))
@@ -520,7 +546,7 @@ fun ConnectorsPageAuthorize() {
     var brokerCfg by remember { mutableStateOf<Map<String, Boolean>?>(null) }
     // Restored broker/token services (workstream 6): slug, name, description, section.
     val brokerSvc = listOf(
-        listOf("google", "Google Workspace", "Gmail, Drive and Calendar", "Productivity"),
+        listOf("google", "Google Workspace", "Gmail, Drive, Calendar, Docs, Sheets, Slides, Contacts, Tasks, Forms, YouTube", "Productivity"),
         listOf("slack", "Slack", "Channels and messages", "Communication"),
         listOf("figma", "Figma", "Design files and comments", "Developer"),
         listOf("asana", "Asana", "Tasks and projects", "Productivity"),
