@@ -603,7 +603,7 @@ object Llm {
                     CliAgent("custom", "Custom Agent", "", "", null, it, "", "custom") } else null
             val out = if (cli != null || custom != null)
                 CliAgents.run(cli ?: custom!!, buildSys.replace("You are Antigravity building", "You are building"),
-                    history, buildProject) { line -> onReason?.invoke(line) }
+                    history, buildProject, onProgress = { line -> onReason?.invoke(line) })
                 else Antigravity.chat(buildSys, history, buildProject) { line -> onReason?.invoke(line) }
             onDelta(out)
             return out
