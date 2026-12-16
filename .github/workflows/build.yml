@@ -5,7 +5,7 @@ on:
       tag:
         description: "Build tag"
         required: false
-        default: "v3.0.1"
+        default: "v3.0.2"
   push:
     branches: [main]
     paths:
@@ -25,23 +25,40 @@ jobs:
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;27.0.12077973" "cmake;3.22.1"
+      - name: Restore release signing from secrets
+        env:
+          KEYSTORE_B64: ${{ secrets.AXION_KEYSTORE_B64 }}
+          STORE_PASSWORD: ${{ secrets.AXION_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.AXION_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.AXION_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            mkdir -p signing
+            printf '%s' "$KEYSTORE_B64" | base64 -d > signing/axion-next.jks
+            {
+              echo "storeFile=signing/axion-next.jks"
+              echo "storePassword=$STORE_PASSWORD"
+              echo "keyAlias=$KEY_ALIAS"
+              echo "keyPassword=$KEY_PASSWORD"
+            } > signing/keystore.properties
+            echo "Release signing restored from secrets."
+          else
+            echo "No signing secret; debug fallback."
+          fi
       - name: Build Axion Next APK
         run: bash build.sh
       - name: Verify APK & signing cert
         run: |
           APK=$(find source/app/build/outputs/apk/release -name '*.apk' 2>/dev/null | head -1 || true)
           if [ -z "$APK" ]; then
-            APK=$(find source/app/build/outputs/apk/debug -name '*.apk' 2>/dev/null | head -1 || true)
-          fi
-          if [ -z "$APK" ]; then
-            echo "ERROR: No APK produced!"
+            echo "ERROR: No release APK produced!"
             exit 1
           fi
           echo "APK=$APK"
           ls -lh "$APK"
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$APK" | grep -i "SHA-256" || true
-          cp "$APK" AxionNext-3.0.1.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$APK" | grep -i "SHA-256"
+          cp "$APK" AxionNext-3.0.2.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: AxionNext-3.0.1-apk
-          path: AxionNext-3.0.1.apk
+          name: AxionNext-3.0.2-apk
+          path: AxionNext-3.0.2.apk

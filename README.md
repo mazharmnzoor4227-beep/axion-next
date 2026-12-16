@@ -1,4 +1,4 @@
-# Axion Next 3.0.1
+# Axion Next 3.0.2
 
 Axion Next is Mazhar Ansari's agentic Android app (Kotlin / Jetpack Compose).
 
@@ -12,7 +12,7 @@ Axion Next is Mazhar Ansari's agentic Android app (Kotlin / Jetpack Compose).
 
 ## App facts
 - applicationId: `com.mazharansari.axion.next`
-- versionName: `3.0.1`, versionCode: `101`
+- versionName: `3.0.2`, versionCode: `102`
 - compileSdk 36, JDK 17, Android Gradle Plugin via Gradle wrapper.
 - This is a separate app from the older Axion (`com.mazharansari.lumi`); it installs alongside it and does not update over it.
 
