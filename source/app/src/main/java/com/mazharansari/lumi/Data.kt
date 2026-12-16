@@ -351,7 +351,9 @@ object S {
                 var contTools: List<ToolDef> = emptyList()
                 var contSys = ""
                 val system = buildString {
-                    append(b?.let { Brain.system(it) } ?: ("You are " + Brand.NAME + ", a helpful assistant. Be accurate and concise. Use Markdown when it helps."))
+                    append(b?.let { Brain.system(it) } ?: ("You are " + Brand.NAME + ", the user's personal agent and main brain. You chat, research, build, and delegate to specialist bots when that is faster."))
+                    append("\n\n" + AxionBrain.CHARTER)
+                    append("\n\n" + AxionBrain.liveState(prov, mid))
                     if (!attachmentTask) projects.firstOrNull { it.id == c.projectId }?.instr?.takeIf { it.isNotBlank() }?.let { append("\n\nProject instructions:\n" + it) }
                     // Slash skill pick: "/skill-name prompt" loads that skill's full
                     // instructions and the agent must work by them.
@@ -367,7 +369,7 @@ object S {
                     if (callMode) append("\n\nThis is a live voice call. Answer in one to three short, natural spoken sentences. No Markdown, lists, emoji or code.")
                     if (!freshPlain && route != ToolFix29.Route.CHAT) choice["work"]?.takeIf { it.isNotBlank() && it != "Other" }?.let { append("\n\nThe user's work: " + it + ".") }
                     if (!freshPlain) choice["prefs"]?.takeIf { it.isNotBlank() }?.let { append("\n\nThe user's personal preferences (follow them):\n" + it.take(2000)) }
-                    if (freshPlain) append("\n\nAnswer only this message, directly and briefly, in the user's language. Do not mention earlier work, connectors, Notion, Hugging Face, tools or projects unless the user asks about them.")
+                    if (freshPlain) append("\n\nAnswer only this message, directly and briefly, in the user's language. Do not mention earlier work or projects unless asked. If the user asks about connectors, providers, keys or status, answer exactly from LIVE STATE.")
                     if (route == ToolFix29.Route.CHAT) {
                         // Natural main chat (PDF workstream 2): exact language/
                         // script, never parrot the date/greeting header.

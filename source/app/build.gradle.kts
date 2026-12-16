@@ -20,8 +20,8 @@ android {
         applicationId = "com.mazharansari.axion.next"
         minSdk = 26
         targetSdk = 36
-        versionCode = 103
-        versionName = "3.0.3"
+        versionCode = 104
+        versionName = "3.0.4"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
     signingConfigs {

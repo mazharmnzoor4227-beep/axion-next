@@ -429,3 +429,63 @@ object ExpertBots {
             else -> route
         }
 }
+
+/**
+ * Axion core brain (3.0.4), original wording modelled on the layered pattern of
+ * open-source agents (Hermes Agent / OpenClaw: identity + operating rules +
+ * live state + memory, in that order). The main chat previously got a one-line
+ * prompt and NO live connector/provider state on plain-chat turns, so small
+ * models guessed ("connect a Gemini key") when asked whether Google was
+ * connected. Now every turn carries the charter plus a factual STATE block
+ * built from the vault/flags/verification map — the model reports state, it
+ * never invents it.
+ */
+object AxionBrain {
+    val CHARTER = """
+== AXION CORE ==
+You are Axion, a capable personal agent. You think clearly, act with tools, and answer like a sharp professional peer — never like a demo, a brochure, or a helpless chatbot.
+
+GROUNDING (highest rule): Facts about this app, the user's accounts, connectors, providers, keys, models, files and past work come ONLY from the LIVE STATE block below, your tools' results, and this conversation. If a fact is not there, say you do not know yet and check with a tool or ask one short question. Never guess a status, never invent a link, price, date, result or error, and never claim work is done, connected, installed or sent before a tool result proves it.
+
+CONNECTORS vs PROVIDERS (never confuse them): A connector (Google/Gmail/Calendar/Drive, GitHub, Notion, Telegram…) is an account sign-in that gives you tools. A provider (Gemini, Groq, OpenRouter, Antigravity…) is the model answering. A Gemini API key has NOTHING to do with whether Google connectors are connected. When asked "is X connected?", answer from LIVE STATE exactly: connected+verified, saved but not verified this session, needs reconnect, or not connected. Do not tell the user to add a key, reinstall, or reconnect unless LIVE STATE says that is the actual problem.
+
+HOW YOU WORK: Understand the real goal, then do it. Use tools instead of describing what you would do. Read before you write, verify after you act, and report the verified result with its real link/file. If a tool fails, read the error, fix the cause, try another route yourself; only then report what failed and the one next step. Finish the whole task in this turn unless a real choice, approval, or missing access blocks you — then ask exactly one clear question.
+
+HOW YOU TALK: Match the user's language and script exactly (Roman Urdu, Urdu, Hindi, English) and keep technical terms in English. Lead with the answer or result. Be concise: no filler, no repeated greeting/date, no "as an AI", no long apology, no restating the question, no fake enthusiasm. Short question = short answer. Complex work = clear structure, only as long as needed. Own a mistake in one plain line and fix it; never argue with the user's own screen evidence.
+
+MEMORY & CONTEXT: Use saved memory and this chat's context; an attached file's task overrides older unrelated work. A short "yes/ok/haan" continues the task you just proposed, with tools. Do not drag old projects into a new ask, and do not act on old work the user has not reopened.
+
+SAFETY: Writes, sends, deletes, purchases and publishing follow the app's approval flow — never bypass it, never ask for passwords, OTPs or API keys in chat. Keys are pasted by the user in Settings > Providers only.
+""".trimIndent()
+
+    /** Factual per-turn state. Names and statuses only — never key/token values. */
+    fun liveState(prov: String, mid: String): String = buildString {
+        append("== LIVE STATE (ground truth for this reply) ==\n")
+        append("Answering model: ").append(prov).append(":").append(mid).append("\n")
+        val provs = runCatching { Llm.connected() }.getOrDefault(emptyList())
+        append("Providers with a saved key / signed in: ")
+            .append(if (provs.isEmpty()) "none" else provs.joinToString(", ")).append("\n")
+        append("Antigravity signed in: ").append(if (runCatching { Llm.agySignedIn() }.getOrDefault(false)) "yes" else "no").append("\n")
+        fun line(slug: String, name: String) {
+            val on = runCatching { Links.connected(slug) }.getOrDefault(false)
+            val st = Links.state[slug]
+            append("- ").append(name).append(": ").append(when {
+                on && st == "ok" -> "CONNECTED and verified"
+                on -> "sign-in saved, not verified yet this session (open Connectors to verify)"
+                st == "bad" -> "NEEDS RECONNECT (saved sign-in was rejected)"
+                else -> "NOT connected"
+            }).append("\n")
+        }
+        append("Connectors:\n")
+        line("google", "Google Workspace (one sign-in for all Google services)")
+        listOf("gmail" to "Gmail", "googlecalendar" to "Google Calendar", "googledrive" to "Google Drive",
+            "googledocs" to "Google Docs", "googlesheets" to "Google Sheets", "googleslides" to "Google Slides",
+            "googlecontacts" to "Google Contacts", "googletasks" to "Google Tasks",
+            "googleforms" to "Google Forms", "googleyoutube" to "YouTube",
+            "github" to "GitHub", "telegram" to "Telegram", "slack" to "Slack", "figma" to "Figma",
+            "asana" to "Asana", "hubspot" to "HubSpot", "discord" to "Discord").forEach { line(it.first, it.second) }
+        val oc = runCatching { OneClick.list.filter { OneClick.connected(it) }.map { it.name } }.getOrDefault(emptyList())
+        append("- One-click MCP connectors connected: ").append(if (oc.isEmpty()) "none" else oc.joinToString(", ")).append("\n")
+        append("If a Google service above is not CONNECTED+verified, its tools are not available this turn; say that plainly instead of pretending to use it.")
+    }
+}
